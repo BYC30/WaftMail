@@ -200,15 +200,17 @@ jobs:
           assets="$RUNNER_TEMP/waftmail-installers"
           dmgs=("$assets"/*.dmg)
           exes=("$assets"/*-setup.exe)
-          debs=("$assets"/*.deb)
-          appimages=("$assets"/*.AppImage)
+          debs=("$assets"/deb/*.deb)
+          appimages=("$assets"/appimage/*.AppImage)
           if [[ ${#dmgs[@]} -ne 1 || ${#exes[@]} -ne 1 || ${#debs[@]} -ne 1 || ${#appimages[@]} -ne 1 ]]; then
             echo "::error::Expected one macOS DMG, one Windows installer, one Linux DEB and one Linux AppImage."
             exit 1
           fi
           installers=("${dmgs[0]}" "${exes[0]}" "${debs[0]}" "${appimages[0]}")
           checksum="$assets/SHA256SUMS.txt"
-          (cd "$assets" && sha256sum -- "${installers[@]##*/}") > "$checksum"
+          for installer in "${installers[@]}"; do
+            (cd "$(dirname "$installer")" && shasum -a 256 -- "$(basename "$installer")")
+          done > "$checksum"
 
           if existing="$(gh release view "$RELEASE_TAG" --json isDraft,body 2>/dev/null)"; then
             if ! jq -e '.isDraft and (.body | contains("<!-- waftmail-release-workflow -->"))' <<< "$existing" >/dev/null; then
