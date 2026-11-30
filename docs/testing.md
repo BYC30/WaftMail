@@ -4,7 +4,7 @@
 
 GitHub 的 `verify` 汇总 Apple 芯片 Mac、Windows x64 和 Linux x64 的检查。各平台按锁文件安装依赖、构建前端并运行 Rust 测试。Windows 还会测试原生凭据存取与 NSIS 安装、启动和卸载。Linux 在隔离的 D-Bus 会话中验证 Secret Service 凭据读写。成功的 Windows 测试包可在对应 Actions 运行的 Artifacts 下载。
 
-本机常用检查从仓库根目录运行。首次准备环境见 [README](../README.md)。
+本机常用检查从仓库根目录运行。首次准备环境见 [README](../README.zh-CN.md)。
 
 ```sh
 pnpm install --frozen-lockfile

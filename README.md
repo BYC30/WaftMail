@@ -1,43 +1,43 @@
-# ![Waftmail —— 极速、安静的现代邮箱客户端。](docs/assets/waftmail-banner.webp)
+# ![Waftmail — The fast, quiet email client.](docs/assets/waftmail-banner-en.webp)
 
 <p align="center">
-  <strong>简体中文</strong> · <a href="README.en.md">English</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-<p align="center">把多个邮箱放在一个桌面客户端里，查邮件、读会话、回信都顺手。</p>
+<p align="center">Bring your accounts into one desktop app. Find a message, follow the conversation, and get back to writing.</p>
 
 <p align="center">
-  <a href="#下载与登录"><strong>下载与登录</strong></a> ·
-  <a href="#从源码运行">从源码运行</a> ·
-  <a href="#参与贡献">参与贡献</a>
+  <a href="#download-and-connect"><strong>Download and connect</strong></a> ·
+  <a href="#run-from-source">Run from source</a> ·
+  <a href="#contributing">Contributing</a>
 </p>
 
-## 日常邮件
+## Everyday email
 
-- **找邮件**时，可以在本机搜索主题和正文，也可以按账号、文件夹或会话翻阅。
-- **写信和回信**时，可以保存草稿、核对回复对象，转发时带上原邮件的附件。
-- **读到陌生邮件**时，可以查看发件人、可疑链接和跟踪像素的提示，再决定如何处理。
-- **遇到外文或想润色草稿**时，可以按需配置翻译服务或 AI 模型。
+- **Find a message** with local search across subjects and message bodies. Browse mail by account, folder, or conversation.
+- **Pick up where you left off** with saved drafts. Check who will receive a reply and carry original attachments when forwarding.
+- **Check unfamiliar mail** with notices about senders, suspicious links, and tracking pixels.
+- **Translate a message or polish a draft** with the translation service or AI model you configure.
 
-## 下载与登录
+## Download and connect
 
-安装包发布后可在 [GitHub Releases](https://github.com/peng2132/WaftMail/releases) 下载，安装后的应用名为 **Waft**。正式包发布前可以[从源码运行](#从源码运行)。
+Installers will be available on [GitHub Releases](https://github.com/peng2132/WaftMail/releases). The installed app appears as **Waft**. You can [run from source](#run-from-source) before the first public release.
 
-| 平台 | 安装包 |
+| Platform | Installer |
 | --- | --- |
-| Apple 芯片 Mac | 下载 `*_aarch64.dmg`，打开后将 Waft 拖入「应用程序」。 |
-| Windows x64 | 下载 `*_x64-setup.exe`。发布说明会标明签名状态。 |
-| Linux x64 | Ubuntu 或 Debian 用户可安装 `.deb`，也可为 `.AppImage` 添加执行权限后运行。 |
+| Apple silicon Mac | Download `*_aarch64.dmg`, open it, and drag Waft to Applications. |
+| Windows x64 | Download `*_x64-setup.exe`. See the release notes for its signing status. |
+| Linux x64 | Install the `.deb` on compatible Ubuntu or Debian systems, or make the `.AppImage` executable and run it. |
 
-Gmail 和 Outlook 支持浏览器 OAuth 登录。如果构建没有预设 Client ID，可在添加账号的高级设置中填写自己的 Client ID。其他邮箱可以通过 IMAP/SMTP 连接，服务器地址、端口和应用专用密码以邮箱服务商的设置为准。Linux 登录需要桌面会话提供可用的 Secret Service，例如 GNOME Keyring。
+Gmail and Outlook use browser-based OAuth. If your build comes without a default client ID, enter your own under the advanced options when adding an account. For other providers, use their IMAP and SMTP settings and an app password if your provider requires one. Signing in on Linux requires a working desktop Secret Service, such as GNOME Keyring.
 
-## 数据与隐私
+## Data and privacy
 
-邮件索引和草稿保存在本机数据库，邮箱凭据与服务密钥由系统加密保护。邮件同步直连对应邮箱服务商。开启翻译或 AI 功能时，相关请求会交给你配置的服务处理。
+Waftmail stores its mail index and drafts in a local database. The operating system protects account credentials and service keys. Mail sync connects directly to your email provider. When you enable translation or AI features, those requests go to the service you configured.
 
-## 从源码运行
+## Run from source
 
-需要 Node.js 26.13.1、pnpm 10.32.0 和 [rustup](https://rustup.rs/)。Rust 工具链由 [`rust-toolchain.toml`](rust-toolchain.toml) 指定。macOS 需要 Xcode 命令行工具，Windows x64 需要 MSVC、Windows SDK 和 WebView2 Runtime。Linux 需要 WebKitGTK 4.1 和 D-Bus 开发库（Ubuntu 或 Debian 上为 `libdbus-1-dev`）。安装说明见 [Tauri 开发环境](https://v2.tauri.app/start/prerequisites/)。
+Install Node.js 26.13.1, pnpm 10.32.0, and [rustup](https://rustup.rs/). The repository pins Rust in [`rust-toolchain.toml`](rust-toolchain.toml). macOS requires the Xcode Command Line Tools. Windows x64 requires MSVC, the Windows SDK, and the WebView2 Runtime. Linux requires WebKitGTK 4.1 and the D-Bus development library (`libdbus-1-dev` on Ubuntu and Debian). See the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for platform setup.
 
 ```sh
 git clone https://github.com/peng2132/WaftMail.git
@@ -46,10 +46,10 @@ pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-## 参与贡献
+## Contributing
 
-欢迎在 [Issues](https://github.com/peng2132/WaftMail/issues) 报告问题或提出建议。准备改代码时，请查看[贡献指南](CONTRIBUTING.md)、[AI 开发规则](AGENTS.md)和[测试要求](docs/testing.md)。
+Bug reports and ideas are welcome in [Issues](https://github.com/peng2132/WaftMail/issues). Before making changes, read the [contribution guide](CONTRIBUTING.md), [development rules for AI agents](AGENTS.md), and [testing requirements](docs/testing.md). These guides are currently in Chinese.
 
-安全问题请按[安全政策](SECURITY.md)私下报告。仓库设置与打包发布见[发版流程](docs/releasing.md)。
+Report vulnerabilities privately as described in the [security policy](SECURITY.md). Maintainers can find the repository setup and packaging process in the [release guide](docs/releasing.md).
 
-项目代码采用 [Apache License 2.0](LICENSE)。
+Waftmail is licensed under the [Apache License 2.0](LICENSE).
