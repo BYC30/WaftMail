@@ -439,18 +439,33 @@ async fn server(
             tokio::spawn(async move {
                 let mut header = Vec::new();
                 let mut buf = [0; 1024];
-                while !header.windows(4).any(|x| x == b"\r\n\r\n") {
+                let header_end = loop {
+                    if let Some(end) = header.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break end + 4;
+                    }
                     let n = c.read(&mut buf).await.unwrap();
                     if n == 0 {
                         return;
                     }
                     header.extend_from_slice(&buf[..n]);
-                }
-                let request = String::from_utf8(header).unwrap();
+                };
+                let request = std::str::from_utf8(&header[..header_end]).unwrap();
                 let path = request.split_whitespace().nth(1).unwrap();
                 assert!(request
                     .to_lowercase()
                     .contains("authorization: bearer fixture-token"));
+                let content_length = request
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, value)| value.trim().parse::<u64>().unwrap())
+                    .unwrap_or(0);
+                let remaining = content_length.saturating_sub((header.len() - header_end) as u64);
+                // Closing a socket with an unread request body can reset the response on Windows.
+                let drained = tokio::io::copy(&mut (&mut c).take(remaining), &mut tokio::io::sink())
+                    .await
+                    .unwrap();
+                assert_eq!(drained, remaining);
                 let (status, data) = h(path, &root);
                 let body = data.to_string();
                 c.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
@@ -483,9 +498,11 @@ async fn graph_reply_sends_only_after_confirmed_addresses_match_the_remote_draft
             (404, json!({}))
         }
     }).await;
-    let q = req("fixture");
+    let mut q = req("fixture");
+    q.html_body = "<p>synthetic reply body</p>".repeat(512);
     let send = || graph::send_graph_reply_at(&base, "fixture-token", "original", "Sender", "sender@example.invalid", &q);
-    assert_eq!(send().await.outcome, SendOutcome::Sent);
+    let accepted = send().await;
+    assert_eq!(accepted.outcome, SendOutcome::Sent, "{}", accepted.detail);
     matching.store(false, Ordering::SeqCst);
     assert_eq!(send().await.outcome, SendOutcome::Failed);
     assert_eq!(sent.load(Ordering::SeqCst), 1);
