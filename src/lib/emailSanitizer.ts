@@ -1,0 +1,258 @@
+import DOMPurify from "dompurify";
+import trackerRules from "./trackerRules.json";
+import type { AttachmentInfo } from "@/types/mail";
+
+export interface SanitizedEmailResult {
+  html: string;
+  blockedImageCount: number;
+  blockedTrackerCount: number;
+  blockedTrackerVendors: string[];
+  hasQuotes: boolean;
+  declaresDarkScheme: boolean;
+}
+
+const trackerVendors = trackerRules.vendors.map(({ name, host, path }) => ({
+  name, host: new RegExp(host), path: new RegExp(path),
+}));
+const tinyDimension = new RegExp(trackerRules.tinyDimension, "i");
+
+function remoteUrl(value: string): URL | null {
+  try {
+    const url = new URL(value.startsWith("//") ? "https:" + value : value);
+    return ["http:", "https:"].includes(url.protocol) ? url : null;
+  } catch { return null; }
+}
+
+const TINY_TRANSPARENT_SVG =
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 1 1"></svg>'
+  );
+
+const BLOCKED_IMAGE_SVG =
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="72" viewBox="0 0 160 72">' +
+      '<rect x="0.5" y="0.5" width="159" height="71" rx="8" fill="rgba(128,128,128,0.08)" stroke="rgba(128,128,128,0.22)"/>' +
+      '<rect x="68" y="24" width="24" height="18" rx="3" fill="none" stroke="rgba(128,128,128,0.5)" stroke-width="1.5"/>' +
+      '<circle cx="75" cy="30" r="2" fill="rgba(128,128,128,0.5)"/>' +
+      '<path d="M70 40l6-6 4 4 4-3 6 5" fill="none" stroke="rgba(128,128,128,0.5)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+      "</svg>"
+  );
+
+export function sanitizeEmailHtml(
+  rawHtml: string,
+  options: {
+    allowRemoteImages: boolean;
+    blockTrackers: boolean;
+    attachments?: AttachmentInfo[];
+  }
+): SanitizedEmailResult {
+  const declaresDarkScheme =
+    /<meta[^>]+name=["']color-scheme["'][^>]+content=["'][^"']*dark/i.test(
+      rawHtml
+    );
+
+  // Strip dangerous tags and event handlers first with DOMPurify
+  const doc = DOMPurify.sanitize(rawHtml, {
+    RETURN_DOM_FRAGMENT: true,
+    FORBID_TAGS: [
+      "script",
+      "iframe",
+      "object",
+      "embed",
+      "form",
+      "input",
+      "button",
+      "meta",
+      "base",
+      "link",
+    ],
+    FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus"],
+    ADD_ATTR: ["target", "data-waftmail-src"],
+  });
+
+  const cidMap = new Map<string, string>();
+  if (options.attachments) {
+    for (const att of options.attachments) {
+      if (att.contentId && att.previewDataUrl) {
+        const key = att.contentId.trim().replace(/^<|>$/g, "").toLowerCase();
+        if (key) cidMap.set(key, att.previewDataUrl);
+      }
+    }
+  }
+
+  let blockedImageCount = 0;
+  let blockedTrackerCount = 0;
+  const blockedVendors = new Set<string>();
+
+  // Classify before removing srcset so alternate images obey the same pixel policy.
+  for (const node of doc.querySelectorAll("img, picture source[srcset]")) {
+    const src = (node.getAttribute("src") || "").trim();
+    const candidates = (node.getAttribute("srcset") || "").split(",")
+      .map((candidate) => candidate.trim().split(/\s+/, 1)[0]).filter(Boolean);
+    const urls = [src, ...candidates].map(remoteUrl);
+    const tiny = ["width", "height"].every((attr) => tinyDimension.test((node.getAttribute(attr) || "").trim()));
+    const vendors = urls.map((url) => url && trackerVendors.find((rule) =>
+      rule.host.test(url.hostname.replace(/\.$/, "")) && rule.path.test(url.pathname)));
+    const known = vendors.filter((vendor) => !!vendor);
+    if (options.blockTrackers && (known.length || (tiny && urls.some(Boolean)))) {
+      blockedTrackerCount++;
+      for (const vendor of known) blockedVendors.add(vendor.name);
+      if (!known.length) blockedVendors.add("微型远程图片");
+      if (tiny || vendors[0] || node.tagName === "SOURCE") {
+        node.remove();
+        continue;
+      }
+      node.removeAttribute("srcset");
+    }
+    if (!options.allowRemoteImages && node.hasAttribute("srcset")) {
+      if (!src && candidates.some((value) => remoteUrl(value))) blockedImageCount++;
+      node.removeAttribute("srcset");
+    }
+  }
+  if (!options.allowRemoteImages) {
+    for (const node of doc.querySelectorAll("[background]"))
+      node.removeAttribute("background");
+  }
+
+  // Inspect <img> elements for cid inline images, trackers, and remote blocking
+  const imgs = Array.from(doc.querySelectorAll("img"));
+  for (const img of imgs) {
+    const src = (img.getAttribute("src") || "").trim();
+    const isExternal = Boolean(src) && !/^(?:data:|cid:|#)/i.test(src);
+
+    if (/^cid:/i.test(src)) {
+      const cidKey = src.slice(4).trim().replace(/^<|>$/g, "").toLowerCase();
+      const dataUrl = cidMap.get(cidKey);
+      if (dataUrl) {
+        img.setAttribute("src", dataUrl);
+      }
+      continue;
+    }
+
+    const attrW = parseInt(img.getAttribute("width") || "", 10);
+    const attrH = parseInt(img.getAttribute("height") || "", 10);
+    if (!options.allowRemoteImages && isExternal) {
+      blockedImageCount += 1;
+      img.setAttribute("data-waftmail-blocked-src", src);
+      const isSmallIcon =
+        (Number.isFinite(attrW) && attrW <= 48) ||
+        (Number.isFinite(attrH) && attrH <= 48);
+      img.setAttribute("src", isSmallIcon ? TINY_TRANSPARENT_SVG : BLOCKED_IMAGE_SVG);
+      if (!isSmallIcon) {
+        img.style.maxWidth = "100%";
+        img.style.height = "auto";
+        img.style.borderRadius = "6px";
+      }
+    } else if (isExternal) {
+      img.setAttribute("referrerpolicy", "no-referrer");
+      img.setAttribute("loading", "eager");
+    }
+  }
+
+  for (const link of doc.querySelectorAll("a,area")) {
+    const href = (link.getAttribute("href") || link.getAttribute("xlink:href") || "").trim();
+    for (const attr of ["href", "xlink:href", "ping", "download", "target", "data-waftmail-link"]) link.removeAttribute(attr);
+    if (/^(https?:\/\/|mailto:)/i.test(href)) {
+      link.setAttribute("data-waftmail-link", href);
+      link.removeAttribute("role");
+      link.removeAttribute("tabindex");
+    }
+  }
+
+  // Detect and wrap/mark quoted replies (Fog's 7 quote markers)
+  const quoteSelectors = [
+    ".gmail_quote",
+    "blockquote[type='cite']",
+    "#divRplyFwdMsg",
+    "#appendonsend",
+    ".yahoo_quoted",
+    "div[data-marker='__QUOTED_TEXT__']",
+    ".moz-cite-prefix",
+  ];
+  let hasQuotes = false;
+  for (const sel of quoteSelectors) {
+    const found = doc.querySelector(sel);
+    if (found) {
+      found.classList.add("waftmail-quote-block");
+      hasQuotes = true;
+    }
+  }
+
+  // Strip ancient <font size= face=> overrides
+  const fonts = Array.from(doc.querySelectorAll("font"));
+  for (const f of fonts) {
+    f.removeAttribute("size");
+    f.removeAttribute("face");
+  }
+
+  const template = document.createElement("template");
+  template.content.append(doc);
+  return {
+    html: template.innerHTML,
+    blockedImageCount,
+    blockedTrackerCount,
+    blockedTrackerVendors: [...blockedVendors].sort(),
+    hasQuotes,
+    declaresDarkScheme,
+  };
+}
+
+const sanitizedByMessage = new WeakMap<
+  object,
+  Map<string, SanitizedEmailResult>
+>();
+
+/**
+ * Sanitizing is the most expensive step of showing a mail. The result only depends on the
+ * message and two switches, so remember it per message object: refreshes that bring back
+ * an unchanged message, or reopening a recent thread, reuse it instead of re-parsing.
+ */
+export function sanitizeMessageHtml(
+  message: {
+    htmlBody: string;
+    textBody: string;
+    attachments: AttachmentInfo[];
+  },
+  options: { allowRemoteImages: boolean; blockTrackers: boolean }
+): SanitizedEmailResult {
+  const key = `${options.allowRemoteImages ? 1 : 0}${options.blockTrackers ? 1 : 0}`;
+  let perMessage = sanitizedByMessage.get(message);
+  if (!perMessage) {
+    perMessage = new Map();
+    sanitizedByMessage.set(message, perMessage);
+  }
+  let result = perMessage.get(key);
+  if (!result) {
+    result = sanitizeEmailHtml(message.htmlBody || message.textBody, {
+      ...options,
+      attachments: message.attachments,
+    });
+    perMessage.set(key, result);
+  }
+  return result;
+}
+
+/** Middle-ellipsis preserving file extension (Fog §4.3) */
+export function middleEllipsizeFilename(filename: string, maxLen = 28): string {
+  if (filename.length <= maxLen) return filename;
+  const dotIdx = filename.lastIndexOf(".");
+  if (dotIdx > 0 && filename.length - dotIdx <= 8) {
+    const ext = filename.slice(dotIdx);
+    const stem = filename.slice(0, dotIdx);
+    const keep = Math.max(8, maxLen - ext.length - 3);
+    const head = Math.ceil(keep * 0.65);
+    const tail = keep - head;
+    return `${stem.slice(0, head)}…${stem.slice(stem.length - tail)}${ext}`;
+  }
+  const head = Math.ceil((maxLen - 1) * 0.6);
+  const tail = maxLen - 1 - head;
+  return `${filename.slice(0, head)}…${filename.slice(filename.length - tail)}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}

@@ -1,0 +1,1007 @@
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import * as ContextMenu from "@radix-ui/react-context-menu";
+import {
+  Star,
+  Paperclip,
+  Archive,
+  Trash2,
+  MailOpen,
+  Mail,
+  KeyRound,
+  Copy,
+  Check,
+  Rows3,
+  LayoutList,
+  RefreshCw,
+  ShieldAlert,
+  Clock,
+  Reply,
+  AlertOctagon,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
+import { useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
+import { PressButton } from "@/components/motion/PressButton";
+import { AnimatedNumber } from "@/components/motion/AnimatedNumber";
+import { MailListError } from "@/components/MailListError";
+import { getAvatarStyle } from "@/lib/avatarPalette";
+import {
+  EASE_APPLE,
+  SPRING_TACTILE,
+  TRANSITION_FAST,
+} from "@/lib/motion";
+import { cn } from "@/lib/cn";
+import type { ThreadAction, ThreadSummary } from "@/types/mail";
+
+type FlatRow =
+  | { kind: "section"; key: string; title: string }
+  | { kind: "thread"; key: string; thread: ThreadSummary };
+
+const FOLDER_TITLES: Record<string, string> = {
+  inbox: "收件箱",
+  starred: "星标邮件",
+  snoozed: "稍后处理",
+  sent: "已发送",
+  drafts: "草稿箱",
+  archive: "归档",
+  spam: "垃圾邮件",
+  trash: "废纸篓",
+};
+
+function formatRelativeTime(ms: number, nowMs: number): string {
+  const now = new Date(nowMs);
+  const d = new Date(ms);
+  const diff = nowMs - ms;
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}分钟前`;
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "昨天";
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function sectionBucket(ms: number, nowMs: number): string {
+  const now = new Date(nowMs);
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  ).getTime();
+  if (ms >= startOfToday) return "今天";
+  if (ms >= startOfToday - 86_400_000) return "昨天";
+  if (ms >= startOfToday - 7 * 86_400_000) return "本周";
+  return "更早";
+}
+
+const UNKNOWN_SENDER = { name: "未知发件人", email: "" };
+
+const EMPTY_COPY: Record<string, string> = {
+  inbox: "收件箱已清空",
+  starred: "还没有星标邮件",
+  snoozed: "没有稍后处理的邮件",
+  sent: "还没有已发送的邮件",
+  drafts: "没有草稿",
+  archive: "归档里还没有邮件",
+  spam: "没有垃圾邮件",
+  trash: "废纸篓是空的",
+};
+
+/** Ticks once a minute so relative timestamps and day sections stay current. */
+function useMinuteClock(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return now;
+}
+
+function ListSkeleton({ isCompact }: { isCompact: boolean }) {
+  return (
+    <div className="flex-1 overflow-hidden px-2 py-2" aria-hidden>
+      {Array.from({ length: 9 }, (_, i) => (
+        <div
+          key={i}
+          className={cn(
+            "flex items-start gap-2 pl-5 pr-2.5 py-2 animate-pulse",
+            isCompact ? "h-[54px]" : "h-[84px]"
+          )}
+          style={{ animationDelay: `${i * 70}ms`, opacity: 1 - i * 0.09 }}
+        >
+          <div className="mt-0.5 w-7 h-7 shrink-0 rounded-full bg-[var(--waftmail-wash-strong)]" />
+          <div className="flex-1 min-w-0 space-y-2 pt-1">
+            <div className="h-2.5 w-2/5 rounded-full bg-[var(--waftmail-wash-strong)]" />
+            <div className="h-2.5 w-4/5 rounded-full bg-[var(--waftmail-wash)]" />
+            {!isCompact && (
+              <div className="h-2.5 w-3/5 rounded-full bg-[var(--waftmail-wash)]" />
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+interface ThreadRowProps {
+  thread: ThreadSummary;
+  start: number;
+  size: number;
+  isSelected: boolean;
+  isChecked: boolean;
+  isCompact: boolean;
+  isDark: boolean;
+  showBottomDivider: boolean;
+  /** Minute-resolution clock, so relative timestamps stay current. */
+  now: number;
+}
+
+const ThreadRow = memo(function ThreadRow({
+  thread: t,
+  start,
+  size,
+  isSelected,
+  isChecked,
+  isCompact,
+  isDark,
+  showBottomDivider,
+  now,
+}: ThreadRowProps) {
+  const sender = t.participants[0] ?? UNKNOWN_SENDER;
+  const avatarStyle = getAvatarStyle(sender.email || sender.name, isDark);
+  const mutate = (action: ThreadAction) =>
+    void useWaftmailStore.getState().mutateThreads([t.id], action);
+
+  return (
+    <div
+      data-thread-id={t.id}
+      style={{
+        position: "absolute",
+        top: 0,
+        left: 0,
+        width: "100%",
+        height: `${size}px`,
+        transform: `translateY(${start}px)`,
+      }}
+      className="py-[1.5px] overflow-hidden"
+    >
+      <div
+        role="button"
+        tabIndex={0}
+        aria-current={isSelected ? "true" : undefined}
+        onClick={(e) => {
+          const store = useWaftmailStore.getState();
+          if (e.metaKey || e.shiftKey) {
+            store.toggleSelection(t.id);
+          } else {
+            void store.selectThread(t.id);
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            void useWaftmailStore.getState().selectThread(t.id);
+          }
+        }}
+        className={cn(
+          "group relative z-10 h-full flex items-start gap-2 rounded-[10px] pl-1.5 pr-2.5 py-2 transition-colors duration-120 cursor-default outline-none focus-visible:ring-2 focus-visible:ring-[var(--waftmail-accent)]/45",
+          isSelected
+            ? "bg-[var(--waftmail-row-active-bg)] shadow-[var(--waftmail-row-active-shadow)]"
+            : isChecked
+            ? "bg-[var(--waftmail-accent-soft)]"
+            : "hover:bg-[var(--waftmail-wash)]"
+        )}
+      >
+
+        {/* Dedicated 10px Animated Unread Dot Gutter */}
+        <div className="w-2.5 shrink-0 flex justify-center pt-[9px]">
+          <AnimatePresence initial={false}>
+            {t.isUnread && (
+              <motion.span
+                key="dot"
+                initial={{ scale: 0, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0, opacity: 0 }}
+                transition={SPRING_TACTILE}
+                className="w-[6px] h-[6px] rounded-full bg-[var(--waftmail-accent)]"
+              />
+            )}
+          </AnimatePresence>
+        </div>
+
+        {/* Soft-Mineral Pastel Avatar with Smooth Checkbox Morph */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            useWaftmailStore.getState().toggleSelection(t.id);
+          }}
+          title="多选"
+          aria-label={isChecked ? "取消选择" : "选择这封邮件"}
+          aria-pressed={isChecked}
+          className="mt-0.5 w-7 h-7 shrink-0 rounded-full flex items-center justify-center text-[11.5px] font-semibold shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.06)] transition-transform duration-150 active:scale-95"
+          style={
+            isChecked
+              ? {
+                  backgroundColor: "var(--waftmail-accent)",
+                  color: "#ffffff",
+                }
+              : avatarStyle
+          }
+        >
+          <AnimatePresence mode="wait" initial={false}>
+            {isChecked ? (
+              <motion.span
+                key="chk"
+                initial={{ scale: 0.5, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.5, opacity: 0 }}
+                transition={SPRING_TACTILE}
+              >
+                <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+              </motion.span>
+            ) : (
+              <motion.span
+                key="mono"
+                initial={{ scale: 0.8, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.8, opacity: 0 }}
+                transition={TRANSITION_FAST}
+              >
+                {sender.name.slice(0, 1).toUpperCase() || "?"}
+              </motion.span>
+            )}
+          </AnimatePresence>
+        </button>
+
+        {/* 3-line Editorial Typography */}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={cn(
+                  "truncate text-[13px]",
+                  t.isUnread
+                    ? "font-semibold text-[var(--waftmail-ink)]"
+                    : "font-medium text-[var(--waftmail-ink)]/85"
+                )}
+              >
+                {sender.name}
+              </span>
+              {(t.securityRisk === "danger" ||
+                t.securityRisk === "caution") && (
+                <ShieldAlert role="img"
+                  aria-label={t.securityRisk === "danger" ? "会话含高风险邮件" : "会话含需核实的邮件"}
+                  className={cn(
+                    "w-3.5 h-3.5 shrink-0",
+                    t.securityRisk === "danger"
+                      ? "text-[var(--waftmail-red)]"
+                      : "text-[var(--waftmail-amber)]"
+                  )}
+                />
+              )}
+              {t.messageCount > 1 && (
+                <span className="text-[10.5px] font-medium text-[var(--waftmail-ink-3)] tabular-nums">
+                  {t.messageCount}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0 group-hover:opacity-0 transition-opacity duration-120">
+              {t.isStarred && (
+                <Star className="w-3 h-3 fill-[var(--waftmail-amber)] text-[var(--waftmail-amber)]" />
+              )}
+              {t.hasAttachments && (
+                <Paperclip className="w-3 h-3 text-[var(--waftmail-ink-3)]" />
+              )}
+              <span className="text-[11px] text-[var(--waftmail-ink-3)] tabular-nums">
+                {formatRelativeTime(t.lastDate, now)}
+              </span>
+            </div>
+          </div>
+
+          {!isCompact ? (
+            <>
+              <div
+                className={cn(
+                  "truncate text-[12.5px] mt-0.5",
+                  t.isUnread
+                    ? "font-medium text-[var(--waftmail-ink)]"
+                    : "font-normal text-[var(--waftmail-ink-2)]"
+                )}
+              >
+                {t.subject || "(无主题)"}
+              </div>
+              <div className="truncate text-[11.5px] text-[var(--waftmail-ink-3)] mt-0.5 leading-snug">
+                {t.snippet}
+              </div>
+            </>
+          ) : (
+            <div className="truncate text-[11.5px] text-[var(--waftmail-ink-3)] mt-0.5">
+              <span className="text-[var(--waftmail-ink-2)] font-medium">
+                {t.subject}
+              </span>
+              {" — "}
+              {t.snippet}
+            </div>
+          )}
+        </div>
+
+        {/* Inset Whisper Hairline Divider */}
+        {showBottomDivider && (
+          <div className="pointer-events-none absolute bottom-0 left-12 right-3 h-[0.5px] bg-[var(--waftmail-border-subtle)] group-hover:opacity-0 transition-opacity" />
+        )}
+
+        {/* Hover Quick Actions Pill with Slide-in */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="opacity-0 translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-140 ease-[cubic-bezier(0.22,1,0.36,1)] flex items-center gap-0.5 absolute right-2 top-1.5 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-1 py-0.5 shadow-[var(--waftmail-shadow-sm)]"
+        >
+          <button
+            type="button"
+            title="归档 (E)"
+            aria-label="归档"
+            onClick={() => mutate("archive")}
+            className="p-1 rounded hover:bg-[var(--waftmail-wash)] text-[var(--waftmail-ink-2)] press-scale"
+          >
+            <Archive className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            title={t.isUnread ? "标为已读" : "标为未读"}
+            aria-label={t.isUnread ? "标为已读" : "标为未读"}
+            onClick={() => mutate(t.isUnread ? "read" : "unread")}
+            className="p-1 rounded hover:bg-[var(--waftmail-wash)] text-[var(--waftmail-ink-2)] press-scale"
+          >
+            <MailOpen className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            title="删除"
+            aria-label="移至废纸篓"
+            onClick={() => mutate("trash")}
+            className="p-1 rounded hover:bg-[rgba(229,72,77,0.12)] text-[var(--waftmail-red)] press-scale"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+function ThreadMenuItems({ thread: t }: { thread: ThreadSummary }) {
+  const { mutateThreads, openReply } = useWaftmailStore.getState();
+  return (
+    <>
+      <ContextMenu.Item
+        onSelect={() => void openReply(t.id, "reply")}
+        className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[var(--waftmail-ink)] data-[highlighted]:bg-[var(--waftmail-wash)] outline-none cursor-default"
+      >
+        <Reply className="w-3.5 h-3.5 text-[var(--waftmail-ink-2)]" />
+        <span>回复邮件</span>
+      </ContextMenu.Item>
+      <ContextMenu.Item
+        onSelect={() => void mutateThreads([t.id], "archive")}
+        className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[var(--waftmail-ink)] data-[highlighted]:bg-[var(--waftmail-wash)] outline-none cursor-default"
+      >
+        <span className="flex items-center gap-2">
+          <Archive className="w-3.5 h-3.5 text-[var(--waftmail-ink-2)]" />
+          <span>归档完成</span>
+        </span>
+        <span className="text-[10.5px] font-mono text-[var(--waftmail-ink-3)]">E</span>
+      </ContextMenu.Item>
+      <ContextMenu.Item
+        onSelect={() =>
+          void mutateThreads(
+            [t.id],
+            t.isUnread ? "read" : "unread"
+          )
+        }
+        className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[var(--waftmail-ink)] data-[highlighted]:bg-[var(--waftmail-wash)] outline-none cursor-default"
+      >
+        <span className="flex items-center gap-2">
+          <MailOpen className="w-3.5 h-3.5 text-[var(--waftmail-ink-2)]" />
+          <span>{t.isUnread ? "标为已读" : "标为未读"}</span>
+        </span>
+        <span className="text-[10.5px] font-mono text-[var(--waftmail-ink-3)]">U</span>
+      </ContextMenu.Item>
+      <ContextMenu.Item
+        onSelect={() =>
+          void mutateThreads(
+            [t.id],
+            t.isStarred ? "unstar" : "star"
+          )
+        }
+        className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[var(--waftmail-ink)] data-[highlighted]:bg-[var(--waftmail-wash)] outline-none cursor-default"
+      >
+        <span className="flex items-center gap-2">
+          <Star className="w-3.5 h-3.5 text-[var(--waftmail-amber)]" />
+          <span>{t.isStarred ? "取消星标" : "添加星标"}</span>
+        </span>
+        <span className="text-[10.5px] font-mono text-[var(--waftmail-ink-3)]">S</span>
+      </ContextMenu.Item>
+      <ContextMenu.Item
+        onSelect={() =>
+          void mutateThreads([t.id], "snooze", {
+            snoozeUntil: Date.now() + 3_600_000,
+          })
+        }
+        className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[var(--waftmail-ink)] data-[highlighted]:bg-[var(--waftmail-wash)] outline-none cursor-default"
+      >
+        <Clock className="w-3.5 h-3.5 text-[var(--waftmail-amber)]" />
+        <span>1 小时后提醒</span>
+      </ContextMenu.Item>
+      <ContextMenu.Separator className="my-1 h-px bg-[var(--waftmail-border-subtle)]" />
+      <ContextMenu.Item
+        onSelect={() => void mutateThreads([t.id], "spam")}
+        className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[var(--waftmail-ink)] data-[highlighted]:bg-[var(--waftmail-wash)] outline-none cursor-default"
+      >
+        <AlertOctagon className="w-3.5 h-3.5 text-[var(--waftmail-amber)]" />
+        <span>移入垃圾邮件</span>
+      </ContextMenu.Item>
+      <ContextMenu.Item
+        onSelect={() => void mutateThreads([t.id], "trash")}
+        className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[var(--waftmail-red)] data-[highlighted]:bg-[rgba(220,38,38,0.1)] outline-none cursor-default"
+      >
+        <span className="flex items-center gap-2">
+          <Trash2 className="w-3.5 h-3.5" />
+          <span>移至废纸篓</span>
+        </span>
+        <span className="text-[10.5px] font-mono opacity-70">⌫</span>
+      </ContextMenu.Item>
+    </>
+  );
+}
+
+export const MessageList = memo(function MessageList() {
+  const {
+    threads,
+    hasMoreThreads,
+    loadMoreThreads,
+    folders,
+    activeAccountId,
+    activeFolderRole,
+    activeFolderId,
+    selectedThreadId,
+    selectedIds,
+    onlyUnread,
+    hasAttachment,
+    settings,
+    resolvedTheme,
+    syncStatus,
+    listStatus,
+    refreshThreads,
+    toggleFilterUnread,
+    toggleFilterAttachment,
+    clearSelection,
+    mutateThreads,
+    updateSettings,
+    syncNow,
+  } = useWaftmailSelect(
+    "threads",
+    "hasMoreThreads",
+    "loadMoreThreads",
+    "folders",
+    "activeAccountId",
+    "activeFolderRole",
+    "activeFolderId",
+    "selectedThreadId",
+    "selectedIds",
+    "onlyUnread",
+    "hasAttachment",
+    "settings",
+    "resolvedTheme",
+    "syncStatus",
+    "listStatus",
+    "refreshThreads",
+    "toggleFilterUnread",
+    "toggleFilterAttachment",
+    "clearSelection",
+    "mutateThreads",
+    "updateSettings",
+    "syncNow"
+  );
+
+  const parentRef = useRef<HTMLDivElement>(null);
+  const [otpCopied, setOtpCopied] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // One context menu serves the whole list; this is the row it was opened on.
+  const [menuThread, setMenuThread] = useState<ThreadSummary | null>(null);
+  const now = useMinuteClock();
+
+  const otpThreads = useMemo(
+    () => threads.filter((t) => t.isUnread && t.otpCode),
+    [threads]
+  );
+
+  // Sections only move when the calendar day does.
+  const dayStart = new Date(now).setHours(0, 0, 0, 0);
+  const rows = useMemo<FlatRow[]>(() => {
+    const out: FlatRow[] = [];
+    let currentSection = "";
+    for (const thread of threads) {
+      const sec = sectionBucket(thread.lastDate, dayStart);
+      if (sec !== currentSection) {
+        currentSection = sec;
+        out.push({ kind: "section", key: `sec:${sec}`, title: sec });
+      }
+      out.push({ kind: "thread", key: thread.id, thread });
+    }
+    return out;
+  }, [threads, dayStart]);
+
+  const checkedIds = useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  const isCompact = settings.listDensity === "list";
+  const syncingEntry = Object.values(syncStatus).find(
+    (s) => s.state === "syncing"
+  );
+  const errorEntry = Object.values(syncStatus).find((s) => s.state === "error");
+  const isSyncing = Boolean(syncingEntry);
+  const isDark = resolvedTheme === "dark";
+  const filtersActive = onlyUnread || hasAttachment;
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => parentRef.current,
+    getItemKey: (idx) => rows[idx]?.key ?? idx,
+    estimateSize: (idx) => {
+      const r = rows[idx];
+      if (!r || r.kind === "section") return 26;
+      return isCompact ? 54 : 84;
+    },
+    overscan: 8,
+    // The scroller has vertical padding the virtualizer cannot see; without this the row
+    // reached by keyboard ends up clipped at the edge.
+    scrollPaddingStart: 6,
+    scrollPaddingEnd: 14,
+  });
+
+  useEffect(() => {
+    virtualizer.measure();
+  }, [virtualizer, isCompact, rows]);
+
+  // Follow the selection (keyboard navigation), but never pull the list back to it when
+  // the data merely refreshes while the user has scrolled elsewhere.
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  useEffect(() => {
+    if (!selectedThreadId) return;
+    const idx = rowsRef.current.findIndex(
+      (r) => r.kind === "thread" && r.thread.id === selectedThreadId
+    );
+    if (idx >= 0) {
+      virtualizer.scrollToIndex(idx, { align: "auto" });
+    }
+  }, [selectedThreadId, virtualizer]);
+
+  const virtualItems = virtualizer.getVirtualItems();
+
+  const loadingMoreRef = useRef(false);
+  const loadMore = async () => {
+    if (loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      await loadMoreThreads();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  };
+  const loadMoreRef = useRef(loadMore);
+  loadMoreRef.current = loadMore;
+
+  // Fetch the next page as the end of the list scrolls into view.
+  const lastVisibleIndex = virtualItems[virtualItems.length - 1]?.index ?? -1;
+  const nearEnd = rows.length > 0 && lastVisibleIndex >= rows.length - 6;
+  useEffect(() => {
+    if (nearEnd && hasMoreThreads) void loadMoreRef.current();
+  }, [nearEnd, hasMoreThreads, rows.length]);
+
+  const folderTitle = useMemo(() => {
+    if (activeFolderId) {
+      return folders.find((f) => f.id === activeFolderId)?.name ?? "文件夹";
+    }
+    return FOLDER_TITLES[activeFolderRole] ?? "收件箱";
+  }, [activeFolderId, activeFolderRole, folders]);
+
+  const copyOtp = (code: string, threadId: string) => {
+    void navigator.clipboard.writeText(code);
+    setOtpCopied(true);
+    toast.success(`验证码 ${code} 已复制`);
+    window.setTimeout(() => {
+      setOtpCopied(false);
+      void mutateThreads([threadId], "read", { silent: true });
+    }, 600);
+  };
+
+  const clearFilters = () => {
+    if (onlyUnread) void toggleFilterUnread();
+    if (hasAttachment) void toggleFilterAttachment();
+  };
+
+  const firstLoad = threads.length === 0 && listStatus === "loading";
+
+  return (
+    <section className="h-full flex flex-col border-r border-[var(--waftmail-border)] bg-[var(--waftmail-list-bg)] min-w-0">
+      {/* Integrated 52px Draggable Header */}
+      <div
+        data-tauri-drag-region
+        className="h-[52px] px-3.5 flex items-center justify-between gap-2 shrink-0"
+      >
+        <div className="flex items-baseline gap-2 min-w-0">
+          <h1 className="text-[15px] font-semibold tracking-[-0.02em] text-[var(--waftmail-ink)] truncate">
+            {folderTitle}
+          </h1>
+          <AnimatedNumber
+            value={threads.length}
+            className="text-[11px] text-[var(--waftmail-ink-3)]"
+          />
+        </div>
+
+        <div className="waftmail-liquid-pill px-0.5 shrink-0">
+          <PressButton
+            size="icon"
+            tooltip="同步邮箱"
+            onClick={() => void syncNow(activeAccountId)}
+            className="waftmail-liquid-seg w-[32px] p-0"
+          >
+            <RefreshCw
+              className={cn(
+                "w-3.5 h-3.5 transition-transform",
+                isSyncing && "animate-spin text-[var(--waftmail-accent)]"
+              )}
+            />
+          </PressButton>
+          <span className="waftmail-liquid-divider" />
+          <PressButton
+            size="icon"
+            tooltip={isCompact ? "切换卡片视图" : "切换紧凑列表"}
+            onClick={() =>
+              void updateSettings((saved) => ({
+                listDensity: saved.listDensity === "list" ? "card" : "list",
+              }))
+            }
+            className="waftmail-liquid-seg w-[32px] p-0"
+          >
+            {isCompact ? (
+              <Rows3 className="w-3.5 h-3.5" />
+            ) : (
+              <LayoutList className="w-3.5 h-3.5" />
+            )}
+          </PressButton>
+        </div>
+      </div>
+
+      {/* Quiet Filter Chips Strip */}
+      <div className="px-3 pb-2 border-b border-[var(--waftmail-border-subtle)] shrink-0">
+        <div role="group" aria-label="邮件筛选" className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={clearFilters}
+            aria-pressed={!onlyUnread && !hasAttachment}
+            className={cn(
+              "min-h-6 px-2.5 rounded-full text-[11px] font-medium transition-colors press-scale cursor-default",
+              !onlyUnread && !hasAttachment
+                ? "bg-[var(--waftmail-wash-strong)] text-[var(--waftmail-ink)]"
+                : "text-[var(--waftmail-ink-3)] hover:bg-[var(--waftmail-wash)] hover:text-[var(--waftmail-ink-2)]"
+            )}
+          >
+            全部
+          </button>
+          <button
+            type="button"
+            onClick={() => void toggleFilterUnread()}
+            aria-pressed={onlyUnread}
+            className={cn(
+              "min-h-6 px-2.5 rounded-full text-[11px] font-medium transition-colors press-scale cursor-default",
+              onlyUnread
+                ? "bg-[var(--waftmail-accent-soft)] text-[var(--waftmail-accent-text)]"
+                : "text-[var(--waftmail-ink-3)] hover:bg-[var(--waftmail-wash)] hover:text-[var(--waftmail-ink-2)]"
+            )}
+          >
+            未读
+          </button>
+          <button
+            type="button"
+            onClick={() => void toggleFilterAttachment()}
+            aria-pressed={hasAttachment}
+            className={cn(
+              "min-h-6 px-2.5 rounded-full text-[11px] font-medium transition-colors press-scale cursor-default",
+              hasAttachment
+                ? "bg-[var(--waftmail-accent-soft)] text-[var(--waftmail-accent-text)]"
+                : "text-[var(--waftmail-ink-3)] hover:bg-[var(--waftmail-wash)] hover:text-[var(--waftmail-ink-2)]"
+            )}
+          >
+            有附件
+          </button>
+        </div>
+
+        {/* Smooth Height-Animated Batch Selection Bar */}
+        <AnimatePresence initial={false}>
+          {selectedIds.length > 0 && (
+            <motion.div
+              key="batch-bar"
+              initial={{ opacity: 0, height: 0, marginTop: 0 }}
+              animate={{ opacity: 1, height: "auto", marginTop: 6 }}
+              exit={{ opacity: 0, height: 0, marginTop: 0 }}
+              transition={{ duration: 0.16, ease: EASE_APPLE }}
+              className="overflow-hidden"
+            >
+              <div className="flex items-center justify-between rounded-[9px] bg-[var(--waftmail-accent-soft)] px-2.5 py-1 text-[12px]">
+                <span className="font-medium text-[var(--waftmail-accent-text)] flex items-center gap-1">
+                  已选 <AnimatedNumber value={selectedIds.length} /> 封
+                </span>
+                <div className="flex items-center gap-0.5">
+                  <PressButton
+                    size="icon"
+                    tooltip="归档"
+                    onClick={() => void mutateThreads(selectedIds, "archive")}
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                  </PressButton>
+                  <PressButton
+                    size="icon"
+                    tooltip="标为已读"
+                    onClick={() => void mutateThreads(selectedIds, "read")}
+                  >
+                    <MailOpen className="w-3.5 h-3.5" />
+                  </PressButton>
+                  <PressButton
+                    size="icon"
+                    variant="danger"
+                    tooltip="移至废纸篓"
+                    onClick={() => void mutateThreads(selectedIds, "trash")}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </PressButton>
+                  <PressButton
+                    size="icon"
+                    tooltip="取消"
+                    onClick={clearSelection}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </PressButton>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+
+      {/* Smooth Height-Animated Quiet OTP Card */}
+      <AnimatePresence initial={false}>
+        {otpThreads.length > 0 && activeFolderRole === "inbox" && (
+          <motion.div
+            key={otpThreads[0].id}
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.18, ease: EASE_APPLE }}
+            className="overflow-hidden shrink-0"
+          >
+            <div className="mx-2.5 mt-2 rounded-[10px] bg-[var(--waftmail-row-active-bg)] shadow-[var(--waftmail-row-active-shadow)] px-3 py-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-6 h-6 rounded-md bg-[var(--waftmail-accent-soft)] text-[var(--waftmail-accent-text)] flex items-center justify-center shrink-0">
+                  <KeyRound className="w-3.5 h-3.5" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[10.5px] text-[var(--waftmail-ink-3)] truncate">
+                    {otpThreads[0].participants[0]?.name} · 验证码
+                  </div>
+                  <div className="font-mono text-[13.5px] font-bold tracking-widest text-[var(--waftmail-ink)] leading-tight">
+                    {otpThreads[0].otpCode}
+                  </div>
+                </div>
+              </div>
+              <PressButton
+                variant="subtle"
+                size="sm"
+                onClick={() =>
+                  copyOtp(otpThreads[0].otpCode!, otpThreads[0].id)
+                }
+                className="h-6.5 text-[11px] rounded-md"
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  {otpCopied ? (
+                    <motion.span
+                      key="ok"
+                      initial={{ scale: 0.6, opacity: 0 }}
+                      animate={{ scale: 1, opacity: 1 }}
+                      exit={{ scale: 0.6, opacity: 0 }}
+                      transition={SPRING_TACTILE}
+                      className="inline-flex items-center gap-1 text-[var(--waftmail-green)]"
+                    >
+                      <Check className="w-3 h-3" />
+                      <span>已复制</span>
+                    </motion.span>
+                  ) : (
+                    <motion.span
+                      key="copy"
+                      initial={{ scale: 0.85, opacity: 0 }}
+                      animate={{ scale: 1, opacity: 1 }}
+                      exit={{ scale: 0.85, opacity: 0 }}
+                      transition={TRANSITION_FAST}
+                      className="inline-flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>复制</span>
+                    </motion.span>
+                  )}
+                </AnimatePresence>
+              </PressButton>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Virtualized Thread List */}
+      {listStatus === "error" && (
+        <MailListError centered={!threads.length} onRetry={() => void refreshThreads()} />
+      )}
+      {firstLoad ? (
+        <ListSkeleton isCompact={isCompact} />
+      ) : threads.length === 0 ? (
+        listStatus === "ready" && <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+          <div className="w-10 h-10 rounded-2xl bg-[var(--waftmail-wash)] flex items-center justify-center mb-2.5">
+            <Mail className="w-4 h-4 text-[var(--waftmail-ink-3)]" />
+          </div>
+          <div className="text-[13px] font-medium text-[var(--waftmail-ink-2)]">
+            {filtersActive
+              ? "没有符合筛选条件的邮件"
+              : activeFolderId
+                ? "这个文件夹还是空的"
+                : (EMPTY_COPY[activeFolderRole] ?? "这里还没有邮件")}
+          </div>
+          {filtersActive && (
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="mt-2.5 rounded-full bg-[var(--waftmail-wash)] hover:bg-[var(--waftmail-wash-strong)] px-3 py-1 text-[11.5px] font-medium text-[var(--waftmail-accent-text)] transition-colors press-scale cursor-default"
+            >
+              清除筛选
+            </button>
+          )}
+        </div>
+      ) : (
+        <ContextMenu.Root>
+          <ContextMenu.Trigger asChild>
+            <div
+              ref={parentRef}
+              onContextMenu={(e) => {
+                const id = (e.target as HTMLElement).closest<HTMLElement>(
+                  "[data-thread-id]"
+                )?.dataset.threadId;
+                const hit = id ? threads.find((x) => x.id === id) : undefined;
+                if (hit) setMenuThread(hit);
+                // Nothing under the pointer: show no menu at all.
+                else e.preventDefault();
+              }}
+              className="flex-1 overflow-y-auto waftmail-scroll px-2 py-1.5"
+            >
+              <div
+                style={{
+                  height: `${virtualizer.getTotalSize()}px`,
+                  width: "100%",
+                  position: "relative",
+                }}
+              >
+                {virtualItems.map((vItem) => {
+                  const row = rows[vItem.index];
+                  if (!row) return null;
+
+                  if (row.kind === "section") {
+                    return (
+                      <div
+                        key={row.key}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          height: `${vItem.size}px`,
+                          transform: `translateY(${vItem.start}px)`,
+                        }}
+                        className="flex items-center px-3 text-[10.5px] font-semibold tracking-wide text-[var(--waftmail-ink-3)]"
+                      >
+                        {row.title}
+                      </div>
+                    );
+                  }
+
+                  const isSelected = selectedThreadId === row.thread.id;
+                  const nextRow = rows[vItem.index + 1];
+                  return (
+                    <ThreadRow
+                      key={row.key}
+                      thread={row.thread}
+                      start={vItem.start}
+                      size={vItem.size}
+                      isSelected={isSelected}
+                      isChecked={checkedIds.has(row.thread.id)}
+                      isCompact={isCompact}
+                      isDark={isDark}
+                      showBottomDivider={
+                        !isSelected &&
+                        nextRow?.kind === "thread" &&
+                        nextRow.thread.id !== selectedThreadId
+                      }
+                      now={now}
+                    />
+                  );
+                })}
+              </div>
+              {hasMoreThreads && (
+                <div className="py-3 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={loadingMore}
+                    onClick={() => void loadMore()}
+                    className="rounded-full bg-[var(--waftmail-wash)] hover:bg-[var(--waftmail-wash-strong)] px-4 py-1.5 text-[12px] font-medium text-[var(--waftmail-ink-2)] hover:text-[var(--waftmail-ink)] transition-colors press-scale cursor-default disabled:opacity-50"
+                  >
+                    {loadingMore ? "正在加载…" : "加载更早的邮件"}
+                  </button>
+                </div>
+              )}
+            </div>
+          </ContextMenu.Trigger>
+
+          <ContextMenu.Portal>
+            <ContextMenu.Content className="waftmail-context-content z-[220] w-48 rounded-xl border border-[var(--waftmail-border-strong)] bg-[var(--waftmail-surface-elevated)] p-1 shadow-[var(--waftmail-modal-shadow)] text-[12.5px]">
+              {menuThread && <ThreadMenuItems thread={menuThread} />}
+            </ContextMenu.Content>
+          </ContextMenu.Portal>
+        </ContextMenu.Root>
+      )}
+
+      {/* Calm Height-Animated Live Sync / Error Strip */}
+      <AnimatePresence initial={false}>
+        {(syncingEntry || errorEntry) && (
+          <motion.div
+            key="sync-footer"
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.16, ease: EASE_APPLE }}
+            className="overflow-hidden border-t border-[var(--waftmail-border-subtle)] shrink-0"
+          >
+            <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+              <span
+                className={cn(
+                  "truncate",
+                  errorEntry
+                    ? "text-[var(--waftmail-red)]"
+                    : "text-[var(--waftmail-ink-3)]"
+                )}
+              >
+                {(syncingEntry || errorEntry)?.detail}
+              </span>
+              {errorEntry && (
+                <button
+                  type="button"
+                  onClick={() => void syncNow(errorEntry.accountId)}
+                  className="shrink-0 font-medium text-[var(--waftmail-accent-text)] hover:underline cursor-default"
+                >
+                  重试
+                </button>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </section>
+  );
+});

@@ -1,0 +1,373 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+  /* Plane 1: Translucent frosted macOS Sidebar (keeps light text crisp over any wallpaper) */
+  --waftmail-sidebar: rgba(241, 243, 246, 0.72);
+  /* Plane 2: Calm Warm Mineral List Canvas */
+  --waftmail-list-bg: #f6f7f9;
+  --waftmail-bg: #f6f7f9;
+  /* Plane 3: Crisp Paper Reading Surface */
+  --waftmail-paper: #ffffff;
+  --waftmail-surface: #ffffff;
+  --waftmail-surface-elevated: #ffffff;
+  --waftmail-modal-bg: #f8f9fb;
+  --waftmail-card-raised: #ffffff;
+  --waftmail-card-raised-hover: #fcfcfd;
+  --waftmail-card-raised-shadow: 0 1px 2px rgba(15, 18, 28, 0.045),
+    0 0 0 0.5px rgba(15, 18, 28, 0.075);
+  --waftmail-glass: rgba(255, 255, 255, 0.84);
+
+  /* Hairlines & surfaces */
+  --waftmail-border: rgba(15, 18, 28, 0.068);
+  --waftmail-border-subtle: rgba(15, 18, 28, 0.04);
+  --waftmail-border-strong: rgba(15, 18, 28, 0.12);
+
+  /* Tactile floating selection card */
+  --waftmail-row-active-bg: #ffffff;
+  --waftmail-row-active-shadow: 0 1px 2px rgba(15, 18, 28, 0.05),
+    0 0 0 0.5px rgba(15, 18, 28, 0.075);
+
+  /* Typography */
+  --waftmail-ink: #18181c;
+  --waftmail-ink-2: #585963;
+  --waftmail-ink-3: #8c8d96;
+
+  /* Interactive washes & semantic accents */
+  --waftmail-wash: rgba(15, 18, 28, 0.042);
+  --waftmail-wash-strong: rgba(15, 18, 28, 0.072);
+  --waftmail-accent: #2563eb;
+  --waftmail-accent-text: #1d4ed8;
+  --waftmail-accent-soft: rgba(37, 99, 235, 0.095);
+  --waftmail-amber: #d97706;
+  --waftmail-green: #16a34a;
+  --waftmail-red: #dc2626;
+
+  /* Shadows */
+  --waftmail-shadow-sm: 0 1px 2px rgba(15, 18, 28, 0.04),
+    0 0 0 0.5px rgba(15, 18, 28, 0.055);
+  --waftmail-shadow-md: 0 8px 24px rgba(15, 18, 28, 0.08),
+    0 0 0 0.5px rgba(15, 18, 28, 0.06);
+  --waftmail-shadow-lg: 0 20px 48px rgba(15, 18, 28, 0.14),
+    0 0 0 0.5px rgba(15, 18, 28, 0.08);
+  --waftmail-modal-shadow: 0 0 0 0.5px rgba(15, 18, 28, 0.08),
+    0 24px 64px rgba(15, 18, 28, 0.18),
+    0 4px 16px rgba(15, 18, 28, 0.06);
+  --waftmail-liquid-bg: rgba(255, 255, 255, 0.76);
+  --waftmail-liquid-border: rgba(15, 18, 28, 0.085);
+  --waftmail-liquid-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 1px 3px rgba(15, 18, 28, 0.06),
+    0 4px 12px rgba(15, 18, 28, 0.04);
+  --waftmail-liquid-hover: rgba(15, 18, 28, 0.06);
+  --waftmail-settings-sidebar: rgba(244, 245, 248, 0.88);
+  --waftmail-settings-bg: #f5f5f7;
+  --waftmail-settings-card: #ffffff;
+  --waftmail-settings-card-shadow: 0 1px 2px rgba(15, 18, 28, 0.035),
+    0 0 0 0.5px rgba(15, 18, 28, 0.06);
+  --waftmail-settings-nav-active: rgba(15, 18, 28, 0.075);
+  --waftmail-settings-control: rgba(15, 18, 28, 0.055);
+  --waftmail-settings-control-hover: rgba(15, 18, 28, 0.09);
+  --waftmail-menu-bg: rgba(255, 255, 255, 0.88);
+  --waftmail-menu-shadow: 0 0 0 0.5px rgba(15, 18, 28, 0.085),
+    0 16px 38px rgba(15, 18, 28, 0.14),
+    0 4px 12px rgba(15, 18, 28, 0.06);
+}
+
+:root.dark {
+  --waftmail-sidebar: rgba(20, 21, 26, 0.62);
+  --waftmail-list-bg: #121316;
+  --waftmail-bg: #121316;
+  --waftmail-paper: #17181c;
+  --waftmail-surface: #1b1d22;
+  --waftmail-surface-elevated: #202229;
+  --waftmail-modal-bg: #181a1f;
+  --waftmail-card-raised: rgba(255, 255, 255, 0.048);
+  --waftmail-card-raised-hover: rgba(255, 255, 255, 0.088);
+  --waftmail-card-raised-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    0 1px 2px rgba(0, 0, 0, 0.24);
+  --waftmail-glass: rgba(24, 26, 32, 0.80);
+
+  --waftmail-border: rgba(255, 255, 255, 0.065);
+  --waftmail-border-subtle: rgba(255, 255, 255, 0.038);
+  --waftmail-border-strong: rgba(255, 255, 255, 0.12);
+
+  --waftmail-row-active-bg: #22242c;
+  --waftmail-row-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.065),
+    0 1px 2px rgba(0, 0, 0, 0.32);
+
+  --waftmail-ink: #eceef2;
+  --waftmail-ink-2: #9a9da8;
+  --waftmail-ink-3: #636773;
+
+  --waftmail-wash: rgba(255, 255, 255, 0.05);
+  --waftmail-wash-strong: rgba(255, 255, 255, 0.088);
+  --waftmail-accent: #3b82f6;
+  --waftmail-accent-text: #7cb3ff;
+  --waftmail-accent-soft: rgba(59, 130, 246, 0.14);
+  --waftmail-amber: #f59e0b;
+  --waftmail-green: #34d399;
+  --waftmail-red: #f87171;
+
+  --waftmail-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.22),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+  --waftmail-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.40),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --waftmail-shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.54),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --waftmail-modal-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.09),
+    0 24px 64px rgba(0, 0, 0, 0.62),
+    0 4px 16px rgba(0, 0, 0, 0.28);
+  --waftmail-liquid-bg: rgba(44, 46, 54, 0.64);
+  --waftmail-liquid-border: rgba(255, 255, 255, 0.13);
+  --waftmail-liquid-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 2px 8px rgba(0, 0, 0, 0.34),
+    0 1px 2px rgba(0, 0, 0, 0.24);
+  --waftmail-liquid-hover: rgba(255, 255, 255, 0.11);
+  --waftmail-settings-sidebar: rgba(28, 29, 34, 0.88);
+  --waftmail-settings-bg: #16171b;
+  --waftmail-settings-card: #202127;
+  --waftmail-settings-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 1px 3px rgba(0, 0, 0, 0.28);
+  --waftmail-settings-nav-active: rgba(255, 255, 255, 0.105);
+  --waftmail-settings-control: rgba(255, 255, 255, 0.085);
+  --waftmail-settings-control-hover: rgba(255, 255, 255, 0.13);
+  --waftmail-menu-bg: rgba(34, 36, 43, 0.88);
+  --waftmail-menu-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.11),
+    0 20px 44px rgba(0, 0, 0, 0.56),
+    0 4px 12px rgba(0, 0, 0, 0.28);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  color: var(--waftmail-ink);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  text-autospace: normal;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.waftmail-selectable {
+  user-select: text;
+}
+
+/* While a pane divider is dragged, mail frames must not capture the pointer. */
+body.waftmail-resizing iframe {
+  pointer-events: none;
+}
+
+.waftmail-glass {
+  background: var(--waftmail-glass);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+}
+
+.waftmail-liquid-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  border-radius: 9999px;
+  background: var(--waftmail-liquid-bg);
+  border: 0.5px solid var(--waftmail-liquid-border);
+  box-shadow: var(--waftmail-liquid-shadow);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+}
+
+.waftmail-liquid-seg {
+  height: 31px;
+  min-width: 34px;
+  padding: 0 9px;
+  border-radius: 9999px;
+  color: var(--waftmail-ink-2);
+  transition: background-color 120ms ease,
+    color 120ms ease,
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.waftmail-liquid-seg:hover:not(:disabled) {
+  background: var(--waftmail-liquid-hover);
+  color: var(--waftmail-ink);
+}
+
+.waftmail-liquid-divider {
+  width: 0.5px;
+  height: 15px;
+  background: var(--waftmail-border-strong);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.waftmail-dropdown-menu {
+  background: var(--waftmail-menu-bg);
+  box-shadow: var(--waftmail-menu-shadow);
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  transform-origin: var(--radix-dropdown-menu-content-transform-origin, top right);
+  will-change: transform, opacity;
+}
+
+.waftmail-dropdown-menu[data-state="open"] {
+  animation: waftmail-pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.waftmail-dropdown-menu[data-state="closed"] {
+  animation: waftmail-pop-out 110ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.waftmail-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.waftmail-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.waftmail-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 999px;
+}
+
+.waftmail-scroll:hover::-webkit-scrollbar-thumb {
+  background: var(--waftmail-border-strong);
+}
+
+.press-scale {
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.press-scale:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Origin-aware Radix Popover / ContextMenu / Tooltip animations */
+@keyframes waftmail-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes waftmail-pop-out {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96) translateY(-1px);
+  }
+}
+
+.waftmail-popover-content {
+  transform-origin: var(--radix-popover-content-transform-origin, center top);
+  will-change: transform, opacity;
+}
+
+.waftmail-popover-content[data-state="open"] {
+  animation: waftmail-pop-in 170ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.waftmail-popover-content[data-state="closed"] {
+  animation: waftmail-pop-out 120ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.waftmail-context-content {
+  transform-origin: var(--radix-context-menu-content-transform-origin, top left);
+  will-change: transform, opacity;
+}
+
+.waftmail-context-content[data-state="open"] {
+  animation: waftmail-pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.waftmail-context-content[data-state="closed"] {
+  animation: waftmail-pop-out 110ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.waftmail-tooltip-content {
+  transform-origin: var(--radix-tooltip-content-transform-origin, bottom center);
+  will-change: transform, opacity;
+}
+
+.waftmail-tooltip-content[data-state="delayed-open"],
+.waftmail-tooltip-content[data-state="instant-open"] {
+  animation: waftmail-pop-in 140ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.waftmail-tooltip-content[data-state="closed"] {
+  animation: waftmail-pop-out 100ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Apple-style Switch spring */
+.waftmail-switch-thumb {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* TipTap ProseMirror composer styling */
+.tiptap.ProseMirror {
+  outline: none;
+  min-height: 240px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--waftmail-ink);
+  user-select: text;
+}
+
+.tiptap.ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: var(--waftmail-ink-3);
+  pointer-events: none;
+  height: 0;
+}
+
+.tiptap.ProseMirror blockquote {
+  border-left: 2.5px solid var(--waftmail-border-strong);
+  padding-left: 12px;
+  color: var(--waftmail-ink-2);
+  margin: 8px 0;
+}
+
+.tiptap.ProseMirror ul {
+  list-style: disc;
+  padding-left: 20px;
+}
+
+.tiptap.ProseMirror ol {
+  list-style: decimal;
+  padding-left: 20px;
+}
+
+.tiptap.ProseMirror a {
+  color: var(--waftmail-accent-text);
+  text-decoration: underline;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

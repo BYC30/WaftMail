@@ -1,0 +1,686 @@
+use crate::credentials::load_secret;
+use crate::db::{Database, MutationOpPayload};
+use crate::mail::{gmail, graph, imap, oauth, smtp};
+use crate::models::{
+    AuthMethod, ComposeRequest, ProviderKind, SendOutcome, SendResponse, SyncStatusPayload,
+};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, LazyLock, Weak},
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter, Manager};
+
+type LockTable = LazyLock<tokio::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>;
+
+async fn keyed_lock(table: &'static LockTable, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = table.lock().await;
+        locks.retain(|_, v| v.strong_count() > 0);
+        if let Some(v) = locks.get(id).and_then(Weak::upgrade) {
+            v
+        } else {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(id.to_owned(), Arc::downgrade(&lock));
+            lock
+        }
+    };
+    lock.lock_owned().await
+}
+
+/// One sync (or removal) per account at a time. Sending does NOT take this lock: a sync can
+/// run for a long while, and mail waiting to go out must not queue behind it.
+pub(crate) async fn account_lock(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: LockTable = LazyLock::new(Default::default);
+    keyed_lock(&LOCKS, id).await
+}
+
+/// Held only while an OAuth token is refreshed, so a sync and a send that both find the
+/// token expired do not refresh it twice (which can invalidate the first result).
+pub(crate) async fn auth_lock(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: LockTable = LazyLock::new(Default::default);
+    keyed_lock(&LOCKS, id).await
+}
+
+fn emit_status(app: &AppHandle, account_id: &str, state: &str, detail: String, pending: i64) {
+    let _ = app.emit(
+        "waftmail://sync-status",
+        SyncStatusPayload {
+            account_id: account_id.to_string(),
+            state: state.into(),
+            detail,
+            pending_ops_count: pending,
+        },
+    );
+}
+
+fn emit_data_changes(app: &AppHandle, db: &Database) {
+    if let Some(changes) = db.take_sync_changes() {
+        let _ = app.emit("waftmail://data-changed", changes);
+    }
+}
+
+pub async fn sync_account_now(
+    app: &AppHandle,
+    db: &Database,
+    account_id: &str,
+) -> Result<usize, String> {
+    let _guard = account_lock(account_id).await;
+    sync_locked(app, db, account_id).await
+}
+
+async fn poll_account<F, Fut>(interval: Duration, mut sync: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<bool>>,
+{
+    let mut failures = 0;
+    while let Some(ok) = sync().await {
+        failures = if ok { 0 } else { (failures + 1).min(3) };
+        let delay = (interval * (1 << failures)).min(Duration::from_secs(300));
+        tokio::time::sleep(delay).await;
+    }
+}
+
+pub async fn background_sync(app: AppHandle, db: Database) {
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut workers = HashMap::new();
+    loop {
+        if db.release_due_snoozes().is_ok_and(|count| count > 0) {
+            let _ = app.emit("waftmail://data-changed", ());
+        }
+        workers.retain(|_, worker: &mut tauri::async_runtime::JoinHandle<()>| !worker.inner().is_finished());
+        if let Ok(ids) = db.sync_account_ids() {
+            for id in ids {
+                workers.entry(id.clone()).or_insert_with(|| {
+                    let (app, db) = (app.clone(), db.clone());
+                    tauri::async_runtime::spawn(async move {
+                        poll_account(Duration::from_secs(60), || {
+                            let (app, db, id) = (&app, &db, &id);
+                            async move {
+                                match db.can_sync_in_background(id) {
+                                    Ok(true) => Some(sync_account_now(app, db, id).await.is_ok()),
+                                    Ok(false) => None,
+                                    Err(_) => Some(false),
+                                }
+                            }
+                        }).await;
+                    })
+                });
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn slow_account_does_not_block_repeated_polls_for_another_account() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let slow = {
+        let gate = gate.clone();
+        tokio::spawn(poll_account(Duration::from_millis(5), move || {
+            let gate = gate.clone();
+            async move { gate.notified().await; None }
+        }))
+    };
+    let mut rounds = 0;
+    tokio::time::timeout(Duration::from_secs(1), poll_account(Duration::from_millis(5), || {
+        rounds += 1;
+        std::future::ready((rounds < 4).then_some(true))
+    })).await.unwrap();
+    assert_eq!(rounds, 4);
+    assert!(!slow.is_finished());
+    gate.notify_one();
+    slow.await.unwrap();
+}
+
+/// Follow-up work requested by local actions, per account. `true` means the action moved
+/// mail between folders, which needs a pull afterwards; flag changes only need the push.
+static FOLLOW_UPS: LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+    LazyLock::new(Default::default);
+
+/// Sends the user's change (read, star, archive, …) to the server soon.
+///
+/// Requests made while one is already waiting are folded into it, so ten quick actions end
+/// up as one connection instead of ten full syncs queued behind each other.
+pub fn schedule_follow_up(app: &AppHandle, db: &Database, account_id: &str, moved_mail: bool) {
+    {
+        let mut waiting = FOLLOW_UPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pull) = waiting.get_mut(account_id) {
+            *pull |= moved_mail;
+            return;
+        }
+        waiting.insert(account_id.to_owned(), moved_mail);
+    }
+    let (app, db, account_id) = (app.clone(), db.clone(), account_id.to_owned());
+    tauri::async_runtime::spawn(async move {
+        // Give a burst of actions a moment to finish before going to the network.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let _guard = account_lock(&account_id).await;
+        // Taken only now: whatever was requested while we waited is covered by this run.
+        let moved_mail = FOLLOW_UPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&account_id)
+            .unwrap_or(false);
+        let imap_style = db.get_account(&account_id).ok().flatten().is_some_and(|a| {
+            !matches!(
+                (&a.provider, &a.auth_method),
+                (ProviderKind::Gmail, AuthMethod::Oauth) | (ProviderKind::Outlook, AuthMethod::Oauth)
+            )
+        });
+        // Only IMAP hands out new message numbers when mail moves; there the folders have to
+        // be read again. Gmail and Outlook keep their ids, the push alone is enough.
+        if moved_mail && imap_style {
+            let _ = sync_locked(&app, &db, &account_id).await;
+        } else {
+            let _ = push_locked(&app, &db, &account_id).await;
+        }
+    });
+}
+
+/// Sends queued local changes to the server without reading the mailbox back.
+async fn push_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result<(), String> {
+    let Some(account) = db.get_account(account_id)? else {
+        return Err("账号不存在".into());
+    };
+    if account.provider == ProviderKind::Demo || db.count_pending_ops(Some(account_id))? == 0 {
+        return Ok(());
+    }
+    let changes = db.track_sync_changes(account_id);
+    let db = &changes;
+    let res = async {
+        let mut secret = load_secret(account_id)?;
+        if account.auth_method == AuthMethod::Oauth {
+            oauth::ensure_fresh_access_token(db, account_id, &account.provider, &mut secret)
+                .await?;
+        }
+        let mut session = None;
+        let written = drain_pending_ops(db, &account, &secret, &mut session).await;
+        imap::close(session).await;
+        written
+    }
+    .await;
+    let pending = db.count_pending_ops(Some(account_id)).unwrap_or(0);
+    match &res {
+        Ok(()) if pending == 0 => {
+            emit_status(app, account_id, "idle", "已同步至最新".into(), pending)
+        }
+        Ok(()) => {}
+        Err(e) => {
+            emit_status(app, account_id, "error", e.clone(), pending);
+        }
+    }
+    emit_data_changes(app, db);
+    res
+}
+
+async fn sync_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result<usize, String> {
+    let Some(account) = db.get_account(account_id)? else {
+        return Err("账号不存在".into());
+    };
+
+    if account.provider == ProviderKind::Demo {
+        let pending = db.count_pending_ops(Some(account_id)).unwrap_or(0);
+        emit_status(app, account_id, "idle", "本地演示邮箱已就绪".into(), pending);
+        return Ok(0);
+    }
+
+    let pending_count = db.count_pending_ops(Some(account_id)).unwrap_or(0);
+    emit_status(
+        app,
+        account_id,
+        "syncing",
+        format!("正在同步 {}…", account.email),
+        pending_count,
+    );
+
+    let changes = db.track_sync_changes(account_id);
+    let db = &changes;
+    let work = tokio::time::timeout(std::time::Duration::from_secs(3600), async {
+        // 1. Drain pending_ops first (refresh OAuth token if needed)
+        let mut secret = load_secret(account_id)?;
+        if account.auth_method == AuthMethod::Oauth {
+            oauth::ensure_fresh_access_token(db, account_id, &account.provider, &mut secret)
+                .await?;
+        }
+        // IMAP: the connection that pushes local changes is kept for the pull below.
+        let mut session = None;
+        let written = drain_pending_ops(db, &account, &secret, &mut session).await;
+
+        let attachments_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("attachments");
+
+        // 2. Pull remote changes
+        let pulled = match (&account.provider, &account.auth_method) {
+            (ProviderKind::Gmail, AuthMethod::Oauth) => {
+                let tok = oauth::ensure_fresh_access_token(
+                    db,
+                    account_id,
+                    &account.provider,
+                    &mut secret,
+                )
+                .await?;
+                gmail::sync_gmail_account(db, account_id, &tok).await
+            }
+            (ProviderKind::Outlook, AuthMethod::Oauth) => {
+                let tok = oauth::ensure_fresh_access_token(
+                    db,
+                    account_id,
+                    &account.provider,
+                    &mut secret,
+                )
+                .await?;
+                graph::sync_graph_account(db, account_id, &tok).await
+            }
+            _ => {
+                let (cred, is_oauth) = if let Some(ref pwd) = secret.password {
+                    (pwd.as_str(), false)
+                } else if let Some(ref tok) = secret.access_token {
+                    (tok.as_str(), true)
+                } else {
+                    return Err("钥匙串中未找到密码或授权令牌".into());
+                };
+                imap::sync_imap_account(
+                    session.take(),
+                    db,
+                    account_id,
+                    &account.email,
+                    &account.server_config,
+                    cred,
+                    is_oauth,
+                    &attachments_dir,
+                )
+                .await
+            }
+        };
+        imap::close(session).await;
+
+        let n = pulled?;
+        written?;
+        Ok::<_, String>(n)
+    });
+    tokio::pin!(work);
+
+    // A first sync can run for many minutes. Tell the window whenever new mail has been
+    // stored since the last look, instead of only once at the very end.
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(1500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let res = loop {
+        tokio::select! {
+            done = &mut work => break done,
+            _ = tick.tick() => emit_data_changes(app, db),
+        }
+    }
+    .unwrap_or_else(|_| Err("同步已到本轮时限，已保存的邮件将在下一轮继续核对".into()));
+
+    let after_pending = db.count_pending_ops(Some(account_id)).unwrap_or(0);
+    let result = match res {
+        Ok(cnt) if after_pending == 0 => {
+            emit_status(
+                app,
+                account_id,
+                "idle",
+                if cnt > 0 {
+                    format!("已同步 {cnt} 封新邮件")
+                } else {
+                    "已同步至最新".into()
+                },
+                after_pending,
+            );
+            Ok(cnt)
+        }
+        result => {
+            let err = result
+                .err()
+                .unwrap_or_else(|| format!("仍有 {after_pending} 项远端操作等待确认或重试"));
+            emit_status(app, account_id, "error", err.clone(), after_pending);
+            Err(err)
+        }
+    };
+    // Publish unannounced commits even if the provider failed partway through the sync.
+    emit_data_changes(app, db);
+    result
+}
+
+async fn drain_pending_ops(
+    db: &Database,
+    account: &crate::models::Account,
+    secret: &crate::credentials::AccountSecret,
+    session: &mut Option<imap::ImapSession>,
+) -> Result<(), String> {
+    let mut first_error = None;
+    let mut moves = imap::ImapMoveContext::default();
+    // The queue hands out 20 operations at a time; keep going while it stays full.
+    for _ in 0..25 {
+        let ops = db.list_due_pending_ops(&account.id)?;
+        let full_batch = ops.len() >= 20;
+        drain_batch(db, account, secret, session, &mut moves, ops, &mut first_error).await?;
+        if !full_batch || first_error.is_some() {
+            break;
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+async fn drain_batch(
+    db: &Database,
+    account: &crate::models::Account,
+    secret: &crate::credentials::AccountSecret,
+    session: &mut Option<imap::ImapSession>,
+    moves: &mut imap::ImapMoveContext,
+    ops: Vec<crate::models::PendingOp>,
+    first_error: &mut Option<String>,
+) -> Result<(), String> {
+    let mut failed_slots = std::collections::HashSet::new();
+    for op in ops {
+        if failed_slots.contains(&op.slot_key) {
+            continue;
+        }
+        const MISSING_TARGET: &str =
+            "目标文件夹已被移除，请重新选择目录，并在设置的邮箱页关闭旧操作。";
+        let mut move_started = false;
+        let res = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            let payload = serde_json::from_str::<MutationOpPayload>(&op.payload_json)
+                .map_err(|e| e.to_string())?;
+            let dest = match payload.target_folder_id.as_deref() {
+                Some(id) => Some(db.remote_folder(&account.id, id)?.ok_or(MISSING_TARGET)?),
+                None => None,
+            };
+            match (&account.provider, &account.auth_method) {
+                (ProviderKind::Gmail, AuthMethod::Oauth) => {
+                    if let Some(ref tok) = secret.access_token {
+                        gmail::apply_gmail_action(
+                            tok,
+                            &payload.action,
+                            &payload.provider_msg_ids,
+                            dest.as_deref(),
+                        )
+                        .await
+                    } else {
+                        Err("missing token".into())
+                    }
+                }
+                (ProviderKind::Outlook, AuthMethod::Oauth) => {
+                    if let Some(ref tok) = secret.access_token {
+                        graph::apply_graph_action(
+                            tok,
+                            &payload.action,
+                            &payload.provider_msg_ids,
+                            dest.as_deref(),
+                        )
+                        .await
+                    } else {
+                        Err("missing token".into())
+                    }
+                }
+                _ => {
+                    let (cred, is_oauth) = if let Some(ref p) = secret.password {
+                        (p.as_str(), false)
+                    } else if let Some(ref t) = secret.access_token {
+                        (t.as_str(), true)
+                    } else {
+                        ("", false)
+                    };
+                    if cred.is_empty() {
+                        Err("missing credential".into())
+                    } else if payload.remote_uids.is_empty() {
+                        Ok(())
+                    } else {
+                        // One login serves every queued operation (and the pull after it).
+                        if session.is_none() {
+                            *session = Some(
+                                imap::connect_imap(
+                                    &account.server_config,
+                                    &account.email,
+                                    cred,
+                                    is_oauth,
+                                )
+                                .await?,
+                            );
+                        }
+                        let live = session.as_mut().ok_or("IMAP 连接不可用")?;
+                        imap::apply_imap_action(
+                            live,
+                            db,
+                            &op.op_id,
+                            &payload,
+                            dest.as_deref(),
+                            moves,
+                            &mut move_started,
+                        )
+                        .await
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err("远端操作超时".into()));
+
+        match res {
+            Ok(()) => {
+                db.complete_pending_op(&op.op_id)?;
+            }
+            Err(e) => {
+                // After a failure or a timeout the connection may be mid-command; never
+                // reuse it. The next operation logs in again.
+                *session = None;
+                *moves = imap::ImapMoveContext::default();
+                let e = if move_started {
+                    imap::MOVE_OUTCOME_UNKNOWN.to_string()
+                } else {
+                    e
+                };
+                if matches!(
+                    e.as_str(),
+                    imap::MOVE_OUTCOME_UNKNOWN | imap::MOVE_UNSUPPORTED
+                        | imap::MOVE_TARGET_UNCLEAR | imap::CHANGED_FOLDER | MISSING_TARGET
+                ) {
+                    db.mark_op_for_review(&op.op_id, &e)?;
+                } else {
+                    db.fail_pending_op(&op.op_id, &e)?;
+                }
+                failed_slots.insert(op.slot_key);
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn send_message_now(db: &Database, req: &ComposeRequest) -> Result<SendResponse, String> {
+    req.validate_recipients()?;
+    let Some(account) = db.get_account(&req.account_id)? else {
+        return Err("找不到发送账号".into());
+    };
+
+    // Store sent copy locally immediately for responsive UX
+    let sent_folder_id = format!("{}:sent", account.id);
+    let now = chrono::Utc::now().timestamp_millis();
+    let local_id = format!("{}:local-sent:{}", account.id, uuid::Uuid::new_v4());
+
+    let to_parts: Vec<_> = req
+        .to
+        .iter()
+        .map(|e| crate::models::Participant {
+            name: e.clone(),
+            email: e.clone(),
+        })
+        .collect();
+    let cc_parts: Vec<_> = req
+        .cc
+        .iter()
+        .map(|e| crate::models::Participant {
+            name: e.clone(),
+            email: e.clone(),
+        })
+        .collect();
+
+    let bcc_parts = req
+        .bcc
+        .iter()
+        .map(|email| crate::models::Participant {
+            name: email.clone(),
+            email: email.clone(),
+        })
+        .collect();
+    if account.provider == ProviderKind::Demo {
+        db.save_local_draft(
+            crate::db::UpsertMessageInput {
+                id: local_id.clone(),
+                account_id: account.id.clone(),
+                folder_id: sent_folder_id,
+                remote_uid: None,
+                uid_validity: None,
+                provider_msg_id: Some(local_id.clone()),
+                provider_thread_id: req.thread_id.clone(),
+                rfc_message_id: format!("<{}@waftmail.local>", uuid::Uuid::new_v4()),
+                in_reply_to: req.in_reply_to.clone().unwrap_or_default(),
+                reply_to: Vec::new(),
+                references_header: req.references.clone().unwrap_or_default(),
+                subject: req.subject.clone(),
+                snippet: req.text_body.chars().take(140).collect(),
+                from: crate::models::Participant {
+                    name: account.display_name.clone(),
+                    email: account.email.clone(),
+                },
+                to: to_parts,
+                cc: cc_parts,
+                bcc: bcc_parts,
+                date: now,
+                is_unread: false,
+                is_starred: false,
+                is_draft: false,
+                is_sent: true,
+                is_trash: false,
+                is_spam: false,
+                in_inbox: false,
+                html_body: req.html_body.clone(),
+                text_body: req.text_body.clone(),
+                list_unsubscribe: None,
+                list_unsubscribe_post: None,
+                labels: vec![],
+                attachments: req.attachment_info(&local_id),
+                local_state: None,
+            },
+            req,
+            None,
+        )?;
+        return Ok(SendResponse {
+            outcome: SendOutcome::Sent,
+            message_id: Some(local_id),
+            detail: "已发送（演示邮箱已存入「已发送」）".into(),
+        });
+    }
+
+    // Attachments staged on disk are loaded only now, for the wire. What gets stored with
+    // the sent copy below stays the light request that merely refers to them.
+    if account.provider == ProviderKind::Outlook && account.auth_method == AuthMethod::Oauth {
+        graph::validate_send_attachments(req)?;
+    }
+    let outgoing = super::files::hydrated(req)?;
+    let mut secret = load_secret(&account.id)?;
+    let resp = match (&account.provider, &account.auth_method) {
+        (ProviderKind::Gmail, AuthMethod::Oauth) => {
+            let tok = oauth::ensure_fresh_access_token(
+                db,
+                &account.id,
+                &account.provider,
+                &mut secret,
+            )
+            .await?;
+            let thread_id = if db.reply_provider_message(req, "gmail")?.is_some() {
+                let prefix = format!("{}:th:", account.id);
+                req.thread_id.as_deref().and_then(|id| id.strip_prefix(&prefix))
+            } else {
+                None
+            };
+            gmail::send_gmail_message(&tok, &account.display_name, &account.email, &outgoing, thread_id).await
+        }
+        (ProviderKind::Outlook, AuthMethod::Oauth) => {
+            let tok = oauth::ensure_fresh_access_token(
+                db,
+                &account.id,
+                &account.provider,
+                &mut secret,
+            )
+            .await?;
+            if let Some(original) = db.reply_provider_message(req, "graph")? {
+                graph::send_graph_reply(&tok, &original, &account.display_name, &account.email, &outgoing).await
+            } else {
+                graph::send_graph_message(&tok, &outgoing).await
+            }
+        }
+        _ => {
+            let pwd = secret.password.as_deref().unwrap_or("");
+            smtp::send_via_smtp(
+                &account.server_config,
+                &account.display_name,
+                &account.email,
+                pwd,
+                &outgoing,
+            )
+            .await
+        }
+    };
+
+    if resp.outcome == SendOutcome::Sent && account.auth_method != AuthMethod::Oauth {
+        let saved = db.save_local_draft(
+            crate::db::UpsertMessageInput {
+                id: local_id.clone(),
+                account_id: account.id.clone(),
+                folder_id: sent_folder_id,
+                remote_uid: None,
+                uid_validity: None,
+                provider_msg_id: Some(local_id.clone()),
+                provider_thread_id: req.thread_id.clone(),
+                rfc_message_id: format!("<{}@waftmail.local>", uuid::Uuid::new_v4()),
+                in_reply_to: req.in_reply_to.clone().unwrap_or_default(),
+                reply_to: Vec::new(),
+                references_header: req.references.clone().unwrap_or_default(),
+                subject: req.subject.clone(),
+                snippet: req.text_body.chars().take(140).collect(),
+                from: crate::models::Participant {
+                    name: account.display_name.clone(),
+                    email: account.email.clone(),
+                },
+                to: to_parts,
+                cc: cc_parts,
+                bcc: bcc_parts,
+                date: now,
+                is_unread: false,
+                is_starred: false,
+                is_draft: false,
+                is_sent: true,
+                is_trash: false,
+                is_spam: false,
+                in_inbox: false,
+                html_body: req.html_body.clone(),
+                text_body: req.text_body.clone(),
+                list_unsubscribe: None,
+                list_unsubscribe_post: None,
+                labels: vec![],
+                attachments: req.attachment_info(&local_id),
+                local_state: if resp.outcome == SendOutcome::Uncertain {
+                    Some("uncertain".into())
+                } else {
+                    None
+                },
+            },
+            req,
+            None,
+        );
+        if let Err(err) = saved {
+            return Ok(SendResponse {
+                detail: format!("{}。本地副本保存失败: {err}", resp.detail),
+                ..resp
+            });
+        }
+    }
+
+    Ok(resp)
+}

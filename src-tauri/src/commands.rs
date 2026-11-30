@@ -1,0 +1,1370 @@
+use crate::ai;
+use crate::credentials::{
+    ai_endpoint, delete_ai_api_key, delete_secret, delete_translation_api_key, load_ai_api_key,
+    load_secret, load_translation_api_key, local_ai, save_ai_api_key, save_secret,
+    save_translation_api_key, AccountSecret,
+};
+use crate::db::{Database, UpsertMessageInput};
+use crate::mail::{gmail, graph, imap, oauth, smtp, sync};
+use crate::models::{
+    Account, AddPasswordAccountRequest, AiConfig, AiPolishRequest, AiPolishResponse,
+    AiReplyRequest, AiReplyResponse, AiTestResult, AppSettings, AuthMethod, AutoconfigResult,
+    ComposeRequest, ContactSuggestion, Folder, MessageBody, MessageDetail, Participant, ProviderKind,
+    ProviderPreset, SaveAiConfigRequest, SaveTranslationConfigRequest, SearchRequest,
+    SearchResultItem, SecurityAnalysis, SendResponse, ServerConfig, TestConnectionResult,
+    ThreadCursor, ThreadDetail, ThreadMutationRequest, ThreadSummary, TranslateSegmentsRequest,
+    TranslateSegmentsResponse, TranslationConfig, TranslationTestResult,
+};
+use crate::translate;
+use crate::providers::presets::{all_presets, capabilities_for, discover_autoconfig};
+use crate::security;
+use chrono::Utc;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+use uuid::Uuid;
+
+pub struct AppState {
+    pub db: Database,
+}
+
+#[tauri::command]
+pub fn list_provider_presets() -> Vec<ProviderPreset> {
+    all_presets()
+}
+
+#[tauri::command]
+pub async fn discover_email_autoconfig(email: String) -> AutoconfigResult {
+    discover_autoconfig(&email).await
+}
+
+#[tauri::command]
+pub async fn test_imap_connection(
+    mut server_config: ServerConfig,
+    email: String,
+    password: String,
+) -> TestConnectionResult {
+    let email = email.trim();
+    server_config.resolve_mailbox_defaults(email);
+    check_password_connection(&server_config, email, password.trim()).await
+}
+
+async fn check_password_connection(
+    server_config: &ServerConfig,
+    email: &str,
+    password: &str,
+) -> TestConnectionResult {
+    let configuration_error = if server_config.smtp_host.trim().is_empty() || server_config.smtp_port == 0 {
+        Some("请填写有效的 SMTP 发信服务器和端口")
+    } else if server_config.imap_port == 0 {
+        Some("请填写有效的 IMAP 收信端口")
+    } else if server_config.imap_host.trim().eq_ignore_ascii_case("outlook.office365.com") {
+        Some("这个 Outlook 服务器需要 Microsoft 浏览器授权，请选择 Outlook 账号连接")
+    } else {
+        None
+    };
+    if let Some(message) = configuration_error {
+        return TestConnectionResult { ok: false, message: message.into(), capabilities: vec![] };
+    }
+    let imap_res = imap::test_imap_connection(server_config, email, password).await;
+    if !imap_res.ok {
+        return imap_res;
+    }
+    match smtp::test_smtp_connection(server_config, email, password).await {
+        Ok(smtp_msg) => TestConnectionResult {
+            ok: true,
+            message: format!("收发验证均通过（{} · {smtp_msg}）", imap_res.message),
+            capabilities: imap_res.capabilities,
+        },
+        Err(smtp_err) => TestConnectionResult {
+            ok: false,
+            message: format!("IMAP 已通过，但 {smtp_err}"),
+            capabilities: imap_res.capabilities,
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn add_password_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut req: AddPasswordAccountRequest,
+) -> Result<Account, String> {
+    let email = req.email.trim().to_string();
+    let password = req.password.trim().to_string();
+    req.server_config.resolve_mailbox_defaults(&email);
+    let check = check_password_connection(&req.server_config, &email, &password).await;
+    if !check.ok {
+        return Err(check.message);
+    }
+
+    let initial_display_name = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| email.split('@').next().unwrap_or(&email).to_string());
+
+    let now = Utc::now().timestamp_millis();
+    let account_id = format!("acc-{}", Uuid::new_v4());
+    save_secret(
+        &account_id,
+        &AccountSecret {
+            password: Some(password),
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+            client_id: None,
+        },
+    )?;
+
+    let account = Account {
+        id: account_id.clone(),
+        email,
+        display_name: initial_display_name,
+        provider: req.provider.clone(),
+        auth_method: AuthMethod::Password,
+        color: req.color.unwrap_or_else(|| "#0090FF".into()),
+        signature: String::new(),
+        server_config: req.server_config,
+        capabilities: capabilities_for(&req.provider),
+        needs_reauth: false,
+        last_synced_at: None,
+        unread_count: 0,
+        created_at: now,
+    };
+
+    state.db.insert_account(&account)?;
+    state.db.ensure_default_folders(&account_id)?;
+
+    // Trigger initial sync in background
+    let db_clone = state.db.clone();
+    let app_clone = app.clone();
+    let acc_clone = account_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = sync::sync_account_now(&app_clone, &db_clone, &acc_clone).await;
+    });
+
+    Ok(account)
+}
+
+#[tauri::command]
+pub async fn start_oauth_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: ProviderKind,
+    client_id: String,
+    color: Option<String>,
+    reauthorize_id: Option<String>,
+) -> Result<Account, String> {
+    let account = oauth::start_pkce_oauth_login(&app, &state.db, provider, client_id, color, reauthorize_id).await?;
+    let db_clone = state.db.clone();
+    let app_clone = app.clone();
+    let acc_id = account.id.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = sync::sync_account_now(&app_clone, &db_clone, &acc_id).await;
+    });
+    Ok(account)
+}
+
+#[tauri::command(async)]
+pub fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, String> {
+    state.db.list_accounts()
+}
+
+#[tauri::command(async)]
+pub fn update_account_profile(
+    state: State<'_, AppState>,
+    account_id: String,
+    display_name: String,
+    color: String,
+    signature: String,
+) -> Result<(), String> {
+    state
+        .db
+        .update_account_profile(&account_id, &display_name, &color, &signature)
+}
+
+#[tauri::command(async)]
+pub fn review_sync_ops(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::models::SyncReviewItem>, String> {
+    state.db.sync_review_items()
+}
+
+#[tauri::command(async)]
+pub fn dismiss_review_op(state: State<'_, AppState>, op_id: String) -> Result<(), String> {
+    state.db.dismiss_review_op(&op_id)
+}
+
+#[tauri::command(async)]
+pub fn account_removal_counts(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<[i64; 3], String> {
+    state.db.removal_counts(&account_id)
+}
+
+#[tauri::command]
+pub async fn remove_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<(), String> {
+    let _lock = sync::account_lock(&account_id).await;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("attachments");
+    if dir.is_dir() {
+        let root = dir.canonicalize().map_err(|e| e.to_string())?;
+        for candidate in state.db.cached_files(&account_id)? {
+            let path = std::path::Path::new(&candidate);
+            if path.is_file()
+                && path
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?
+                    .starts_with(&root)
+            {
+                std::fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+        }
+        let owned = root.join(crate::mail::files::cache_key(&account_id));
+        if owned.is_dir() {
+            std::fs::remove_dir_all(owned).map_err(|e| e.to_string())?;
+        }
+    }
+    delete_secret(&account_id)?;
+    state.db.delete_account(&account_id)
+}
+
+#[tauri::command(async)]
+pub fn list_folders(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> Result<Vec<Folder>, String> {
+    state.db.list_folders(account_id.as_deref())
+}
+
+#[tauri::command(async)]
+pub fn update_folder_meta(
+    state: State<'_, AppState>,
+    folder_id: String,
+    color: Option<String>,
+    is_pinned: Option<bool>,
+) -> Result<(), String> {
+    state
+        .db
+        .update_folder_meta(&folder_id, color.as_deref(), is_pinned)
+}
+
+#[tauri::command(async)]
+pub fn list_threads(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    folder_role: String,
+    folder_id: Option<String>,
+    only_unread: bool,
+    has_attachment: bool,
+    limit: Option<i64>,
+    before: Option<ThreadCursor>,
+) -> Result<Vec<ThreadSummary>, String> {
+    state.db.list_threads(
+        account_id.as_deref(),
+        &folder_role,
+        folder_id.as_deref(),
+        only_unread,
+        has_attachment,
+        limit.unwrap_or(150),
+        before.as_ref(),
+    )
+}
+
+#[tauri::command(async)]
+pub fn get_thread_detail(
+    state: State<'_, AppState>,
+    thread_id: String,
+    spam: Option<bool>,
+) -> Result<Option<ThreadDetail>, String> {
+    state.db.get_thread_view(&thread_id, spam.unwrap_or(false))
+}
+
+#[tauri::command(async)]
+pub fn get_message_body(
+    state: State<'_, AppState>,
+    message_id: String,
+    body_version: i64,
+) -> Result<Option<MessageBody>, String> {
+    state.db.get_message_body(&message_id, body_version)
+}
+
+#[tauri::command(async)]
+pub fn set_message_spam(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+    spam: bool,
+) -> Result<(), String> {
+    if let Some(op) = state.db.set_message_spam(&message_id, spam)? {
+        let (handle, db) = (app.clone(), state.db.clone());
+        tauri::async_runtime::spawn(async move {
+            if spam {
+                tokio::time::sleep(std::time::Duration::from_millis(crate::db::SPAM_UNDO_MS as u64)).await;
+            }
+            sync::schedule_follow_up(&handle, &db, &op.account_id, true);
+        });
+    }
+    let _ = app.emit("waftmail://data-changed", ());
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn undo_message_spam(app: AppHandle, state: State<'_, AppState>, message_id: String) -> Result<bool, String> {
+    let restored = state.db.undo_message_spam(&message_id)?;
+    if restored {
+        let _ = app.emit("waftmail://data-changed", ());
+    }
+    Ok(restored)
+}
+
+#[tauri::command]
+pub async fn mutate_threads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ThreadMutationRequest,
+    spam_scope: Option<bool>,
+) -> Result<(), String> {
+    let ops = state.db.mutate_thread_scope(&req, Some(spam_scope.unwrap_or(false)))?;
+    let _ = app.emit("waftmail://data-changed", ());
+
+    // Flag changes leave every message where it is; only moves need the folders read again.
+    let moved_mail = !matches!(req.action.as_str(), "read" | "unread" | "star" | "unstar");
+    for account_id in ops
+        .into_iter()
+        .map(|op| op.account_id)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        sync::schedule_follow_up(&app, &state.db, &account_id, moved_mail);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> Result<usize, String> {
+    if let Some(id) = account_id {
+        return sync::sync_account_now(&app, &state.db, &id).await;
+    }
+    let accounts = state.db.list_accounts()?;
+    let mut total = 0_usize;
+    let mut errors = Vec::new();
+    let results = futures::future::join_all(accounts.iter().map(|acc| sync::sync_account_now(&app, &state.db, &acc.id))).await;
+    for (acc, result) in accounts.into_iter().zip(results) {
+        match result {
+            Ok(cnt) => total += cnt,
+            Err(e) => errors.push(format!("{}: {e}", acc.email)),
+        }
+    }
+    if errors.is_empty() {
+        Ok(total)
+    } else {
+        Err(errors.join("。"))
+    }
+}
+
+#[tauri::command(async)]
+pub fn search_messages(
+    state: State<'_, AppState>,
+    req: SearchRequest,
+) -> Result<Vec<SearchResultItem>, String> {
+    state.db.search_messages(&req)
+}
+
+#[tauri::command(async)]
+pub fn suggest_contacts(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<ContactSuggestion>, String> {
+    state.db.suggest_contacts(&query)
+}
+
+#[tauri::command]
+pub async fn send_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ComposeRequest,
+) -> Result<SendResponse, String> {
+    let resp = sync::send_message_now(&state.db, &req).await?;
+    let _ = app.emit("waftmail://data-changed", ());
+    Ok(resp)
+}
+
+#[tauri::command(async)]
+pub fn allow_image_sender(state: State<'_, AppState>, sender_email: String) -> Result<(), String> {
+    state.db.allow_image_sender(&sender_email)
+}
+
+#[tauri::command(async)]
+pub fn revoke_image_sender(state: State<'_, AppState>, sender_email: String) -> Result<(), String> {
+    state.db.revoke_image_sender(&sender_email)
+}
+
+#[tauri::command(async)]
+pub fn list_allowed_image_senders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state.db.list_allowed_image_senders()
+}
+
+#[tauri::command(async)]
+pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    state.db.get_settings()
+}
+
+#[tauri::command(async)]
+pub fn save_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<(), String> {
+    state.db.save_settings(&settings)?;
+    crate::apply_window_theme(&app, &settings.theme);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn get_cache_stats(state: State<'_, AppState>) -> Result<(i64, i64), String> {
+    state.db.get_cache_stats()
+}
+
+#[tauri::command(async)]
+pub fn get_cached_security_analysis(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<Option<SecurityAnalysis>, String> {
+    state.db.get_security_analysis(&message_id)
+}
+
+#[tauri::command]
+pub async fn verify_sender_domain(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<crate::models::SenderDomainAuth, String> {
+    let msg = state
+        .db
+        .get_message_for_security(&message_id)?
+        .ok_or("找不到原邮件")?;
+    let account = state
+        .db
+        .get_account(&msg.account_id)?
+        .ok_or("找不到所属账号")?;
+    if account.auth_method != AuthMethod::Oauth
+        || !matches!(
+            account.provider,
+            ProviderKind::Gmail | ProviderKind::Outlook
+        )
+    {
+        return Ok(crate::models::SenderDomainAuth::Unknown);
+    }
+    let id = state
+        .db
+        .provider_message_id(&message_id)?
+        .ok_or("这封邮件没有可核验的服务商原件")?;
+    let mut secret = load_secret(&account.id)?;
+    let token =
+        oauth::ensure_fresh_access_token(&state.db, &account.id, &account.provider, &mut secret)
+            .await?;
+    let result =
+        crate::mail::authentication::verify_remote(&account.provider, &id, &token, &msg.from.email)
+            .await?;
+    let current = state
+        .db
+        .get_message_for_security(&message_id)?
+        .ok_or("原邮件已删除")?;
+    if current.from.email != msg.from.email
+        || current.html_body != msg.html_body
+        || current.text_body != msg.text_body
+        || current.subject != msg.subject
+        || current.rfc_message_id != msg.rfc_message_id
+    {
+        return Err("原邮件已更新，请重新核验".into());
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn analyze_email_security(
+    state: State<'_, AppState>,
+    message_id: String,
+    force_refresh: bool,
+    use_ai: Option<bool>,
+) -> Result<SecurityAnalysis, String> {
+    let verdict = state.db.local_verdict(&message_id)?;
+    let use_ai = use_ai.unwrap_or(false);
+    if !force_refresh && !use_ai {
+        return Ok(verdict);
+    }
+
+    let msg = state
+        .db
+        .get_message_for_security(&message_id)?
+        .ok_or_else(|| "未找到该邮件记录".to_string())?;
+
+    if !use_ai {
+        let health = security::lookup_sender_domain(&msg.from.email).await;
+        return state.db.save_security_review(&msg, Some(health), None);
+    }
+    let cfg = state.db.get_ai_config()?;
+    if !cfg.enabled || !(cfg.has_api_key || local_ai(&cfg.base_url)) {
+        return Err("请先在设置 → AI 助手中启用并配置服务".into());
+    }
+    let cache_key = ai::security_review_key(&cfg);
+    if !force_refresh && verdict.ai_review.as_ref().is_some_and(|r| r.cache_key == cache_key) {
+        return Ok(verdict);
+    }
+    let review = ai::review_email_security(&cfg, &msg, &verdict).await?;
+    let current = state.db.get_ai_config()?;
+    if !current.enabled || ai::security_review_key(&current) != cache_key {
+        return Err("AI 配置已变更，请重新复核".into());
+    }
+    state.db.save_security_review(&msg, None, Some(review))
+}
+
+#[tauri::command(async)]
+pub fn get_ai_config(state: State<'_, AppState>) -> Result<AiConfig, String> {
+    state.db.get_ai_config()
+}
+
+#[tauri::command(async)]
+pub fn save_ai_config(
+    state: State<'_, AppState>,
+    req: SaveAiConfigRequest,
+) -> Result<AiConfig, String> {
+    crate::credentials::ai_endpoint(&req.base_url)?;
+    if let Some(key) = req.api_key {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            delete_ai_api_key(&req.provider_preset, &req.base_url)?;
+        } else {
+            save_ai_api_key(&req.provider_preset, &req.base_url, trimmed)?;
+        }
+    }
+    let has_api_key = load_ai_api_key(&req.provider_preset, &req.base_url).is_some();
+    let cfg = AiConfig {
+        enabled: req.enabled,
+        provider_preset: req.provider_preset,
+        base_url: req.base_url,
+        model: req.model,
+        auto_analyze_phishing: req.auto_analyze_phishing,
+        has_api_key,
+    };
+    state.db.save_ai_config(&cfg)?;
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn test_ai_connection(req: SaveAiConfigRequest) -> AiTestResult {
+    let key = match req.api_key {
+        Some(k) if !k.trim().is_empty() => Some(k),
+        _ => load_ai_api_key(&req.provider_preset, &req.base_url),
+    };
+    ai::test_connection(&req.base_url, key.as_deref(), &req.model).await
+}
+
+#[tauri::command]
+pub async fn ai_generate_reply(
+    state: State<'_, AppState>,
+    req: AiReplyRequest,
+) -> Result<AiReplyResponse, String> {
+    let cfg = state.db.get_ai_config()?;
+    let thread = state
+        .db
+        .get_thread_detail(&req.thread_id)?
+        .ok_or_else(|| "未找到该邮件会话".to_string())?;
+    let account = state.db.get_account(&thread.summary.account_id)?;
+    ai::generate_reply(&cfg, account.as_ref(), &thread, &req).await
+}
+
+#[tauri::command]
+pub async fn ai_polish_draft(
+    state: State<'_, AppState>,
+    req: AiPolishRequest,
+) -> Result<AiPolishResponse, String> {
+    let cfg = state.db.get_ai_config()?;
+    ai::polish_draft(&cfg, &req).await
+}
+
+#[tauri::command(async)]
+pub fn get_translation_config(state: State<'_, AppState>) -> Result<TranslationConfig, String> {
+    state.db.get_translation_config()
+}
+
+#[tauri::command(async)]
+pub fn save_translation_config(
+    state: State<'_, AppState>,
+    req: SaveTranslationConfigRequest,
+) -> Result<TranslationConfig, String> {
+    if !req.deepl_endpoint.trim().is_empty() {
+        ai_endpoint(&req.deepl_endpoint)?;
+    }
+    if !req.custom_base_url.trim().is_empty() {
+        ai_endpoint(&req.custom_base_url)?;
+    }
+
+    if let Some(key) = req.api_key {
+        let trimmed = key.trim();
+        if matches!(req.provider.as_str(), "deepl" | "microsoft" | "custom_llm") {
+            if trimmed.is_empty() {
+                delete_translation_api_key(&req.provider)?;
+            } else {
+                save_translation_api_key(&req.provider, trimmed)?;
+            }
+        }
+    }
+
+    let has_api_key = match req.provider.as_str() {
+        "google" => true,
+        "ai" => {
+            let ai = state.db.get_ai_config().unwrap_or_default();
+            ai.enabled && (ai.has_api_key || local_ai(&ai.base_url))
+        }
+        "custom_llm" => {
+            load_translation_api_key("custom_llm").is_some()
+                || (!req.custom_base_url.trim().is_empty() && local_ai(&req.custom_base_url))
+        }
+        other => load_translation_api_key(other).is_some(),
+    };
+
+    let cfg = TranslationConfig {
+        provider: req.provider,
+        target_language: req.target_language,
+        auto_translate: req.auto_translate,
+        deepl_endpoint: req.deepl_endpoint.trim().to_string(),
+        microsoft_region: if req.microsoft_region.trim().is_empty() {
+            "global".to_string()
+        } else {
+            req.microsoft_region.trim().to_string()
+        },
+        custom_base_url: req.custom_base_url.trim().to_string(),
+        custom_model: req.custom_model.trim().to_string(),
+        has_api_key,
+    };
+    state.db.save_translation_config(&cfg)?;
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn test_translation_config(
+    state: State<'_, AppState>,
+    req: SaveTranslationConfigRequest,
+) -> Result<TranslationTestResult, String> {
+    if !req.deepl_endpoint.trim().is_empty() {
+        ai_endpoint(&req.deepl_endpoint)?;
+    }
+    if !req.custom_base_url.trim().is_empty() {
+        ai_endpoint(&req.custom_base_url)?;
+    }
+    let ai_cfg = state.db.get_ai_config()?;
+    let cfg = TranslationConfig {
+        provider: req.provider.clone(),
+        target_language: req.target_language,
+        auto_translate: req.auto_translate,
+        deepl_endpoint: req.deepl_endpoint.trim().to_string(),
+        microsoft_region: req.microsoft_region.trim().to_string(),
+        custom_base_url: req.custom_base_url.trim().to_string(),
+        custom_model: req.custom_model.trim().to_string(),
+        has_api_key: false,
+    };
+    Ok(translate::test_translation_engine(&cfg, &ai_cfg, req.api_key.as_deref()).await)
+}
+
+#[tauri::command]
+pub async fn translate_segments(
+    state: State<'_, AppState>,
+    req: TranslateSegmentsRequest,
+) -> Result<TranslateSegmentsResponse, String> {
+    let cfg = state.db.get_translation_config()?;
+    let ai_cfg = state.db.get_ai_config()?;
+    translate::translate_batch(&cfg, &ai_cfg, &state.db, &req).await
+}
+
+#[tauri::command(async)]
+pub fn clear_translation_cache(state: State<'_, AppState>) -> Result<usize, String> {
+    state.db.clear_translation_cache()
+}
+
+#[tauri::command(async)]
+pub fn save_draft(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ComposeRequest,
+    notify: Option<bool>,
+) -> Result<String, String> {
+    let draft_id = persist_draft(&state.db, req, None)?;
+    if notify.unwrap_or(true) {
+        let _ = app.emit("waftmail://data-changed", ());
+    }
+    Ok(draft_id)
+}
+
+/// Writes a picked file to disk once and returns the token the compose window uses for it
+/// from then on (see `ComposeAttachment::staged_id`).
+#[tauri::command(async)]
+pub fn stage_attachment(data_base64: String) -> Result<crate::models::StagedAttachment, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("附件内容无法解析: {e}"))?;
+    Ok(crate::models::StagedAttachment {
+        staged_id: crate::mail::files::stage(&bytes)?,
+        size: bytes.len() as i64,
+    })
+}
+
+#[tauri::command(async)]
+pub fn queue_delivery(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ComposeRequest,
+    delay_seconds: u32,
+) -> Result<String, String> {
+    req.validate_recipients()?;
+    let id = persist_draft(
+        &state.db,
+        req,
+        Some(Utc::now().timestamp_millis() + i64::from(delay_seconds) * 1000),
+    )?;
+    crate::DELIVERY_CHANGED.notify_one();
+    let _ = app.emit("waftmail://data-changed", ());
+    Ok(id)
+}
+
+#[tauri::command]
+pub async fn edit_local_draft(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    confirm_uncertain: bool,
+) -> Result<Option<ComposeRequest>, String> {
+    if let Some(req) = state.db.edit_draft(&id, confirm_uncertain)? {
+        return Ok(Some(req));
+    }
+    let Some(msg) = state.db.get_message_for_security(&id)? else {
+        return Ok(None);
+    };
+    if !msg.is_draft {
+        return Ok(None);
+    }
+    let attachments = stage_message_files(&attachment_dir(&app)?, &state.db, &msg).await?;
+    let addresses = |p: Vec<Participant>| p.into_iter().map(|p| p.email).collect();
+    Ok(Some(ComposeRequest {
+        account_id: msg.account_id,
+        to: addresses(msg.to),
+        cc: addresses(msg.cc),
+        bcc: addresses(msg.bcc),
+        subject: msg.subject,
+        html_body: msg.html_body,
+        text_body: msg.text_body,
+        in_reply_to: None,
+        references: None,
+        thread_id: Some(msg.thread_id),
+        draft_id: Some(if id.contains(":draft:") {
+            id
+        } else {
+            format!("draft:{}", Uuid::new_v4())
+        }),
+        attachments,
+    }))
+}
+
+pub(crate) fn persist_draft(
+    db: &Database,
+    mut req: ComposeRequest,
+    send_at: Option<i64>,
+) -> Result<String, String> {
+    let account = db.get_account(&req.account_id)?.ok_or("找不到发送账号")?;
+    if send_at.is_some() && account.provider == ProviderKind::Outlook && account.auth_method == AuthMethod::Oauth {
+        graph::validate_send_attachments(&req)?;
+    }
+    let draft_id = match req.draft_id.as_deref() {
+        Some(id) if id.starts_with("draft:") => id.to_owned(),
+        Some(id)
+            if id.contains(":draft:")
+                && (db.draft_request(id)?.is_some()
+                    || db.get_message_for_security(id)?.is_some_and(|message| {
+                        message.is_draft
+                            && id.starts_with(&format!("{}:draft:", message.account_id))
+                    })) =>
+        {
+            id.to_owned()
+        }
+        _ => format!("draft:{}", Uuid::new_v4()),
+    };
+    req.draft_id = Some(draft_id.clone());
+    let saved = req.clone();
+    let now = Utc::now().timestamp_millis();
+    let to_parts: Vec<Participant> = req
+        .to
+        .iter()
+        .map(|e| Participant {
+            name: e.clone(),
+            email: e.clone(),
+        })
+        .collect();
+    let cc_parts: Vec<Participant> = req
+        .cc
+        .iter()
+        .map(|e| Participant {
+            name: e.clone(),
+            email: e.clone(),
+        })
+        .collect();
+    let bcc_parts: Vec<Participant> = req
+        .bcc
+        .iter()
+        .map(|e| Participant {
+            name: e.clone(),
+            email: e.clone(),
+        })
+        .collect();
+    let snippet: String = req.text_body.trim().chars().take(140).collect();
+
+    db.save_local_draft(
+        UpsertMessageInput {
+            id: draft_id.clone(),
+            account_id: account.id.clone(),
+            folder_id: format!("{}:drafts", account.id),
+            remote_uid: None,
+            uid_validity: None,
+            provider_msg_id: Some(draft_id.clone()),
+            provider_thread_id: req.thread_id.clone(),
+            rfc_message_id: format!("<{draft_id}@waftmail.local>"),
+            in_reply_to: req.in_reply_to.unwrap_or_default(),
+            reply_to: Vec::new(),
+            references_header: req.references.unwrap_or_default(),
+            subject: if req.subject.trim().is_empty() {
+                "(无主题草稿)".into()
+            } else {
+                req.subject
+            },
+            snippet: if snippet.is_empty() {
+                "(空白草稿)".into()
+            } else {
+                snippet
+            },
+            from: Participant {
+                name: account.display_name,
+                email: account.email,
+            },
+            to: to_parts,
+            cc: cc_parts,
+            bcc: bcc_parts,
+            date: now,
+            is_unread: false,
+            is_starred: false,
+            is_draft: true,
+            is_sent: false,
+            is_trash: false,
+            is_spam: false,
+            in_inbox: false,
+            html_body: req.html_body,
+            text_body: req.text_body,
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+            labels: vec![],
+            attachments: saved.attachment_info(&draft_id),
+            local_state: send_at.map(|_| "queued".into()),
+        },
+        &saved,
+        send_at,
+    )?;
+    Ok(draft_id)
+}
+
+fn attachment_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|p| p.join("attachments"))
+        .map_err(|e| e.to_string())
+}
+
+async fn resolve_attachment_file(
+    dir: &std::path::Path,
+    db: &Database,
+    attachment_id: &str,
+) -> Result<(String, std::path::PathBuf), String> {
+    let (att, account_id, provider_msg_id) = db
+        .get_attachment_for_open(attachment_id)?
+        .ok_or_else(|| "未找到该附件记录".to_string())?;
+
+    if let Some(p) = att
+        .local_path
+        .as_deref()
+        .and_then(|s| std::path::Path::new(s).canonicalize().ok())
+    {
+        if p.is_file() && dir.canonicalize().is_ok_and(|root| p.starts_with(root)) {
+            return Ok((att.filename, p));
+        }
+    }
+    let owned = dir.join(crate::mail::files::cache_key(&account_id));
+    if att.id.starts_with(&format!("{}:part:", att.message_id)) {
+        use base64::Engine;
+        let data = att
+            .preview_data_url
+            .as_deref()
+            .and_then(|s| s.split_once(";base64,"))
+            .ok_or("邮件未提供附件内容")?
+            .1;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| e.to_string())?;
+        let dest = crate::mail::files::write_new(&owned, &att.filename, bytes.as_slice())
+            .map_err(|e| e.to_string())?;
+        db.update_attachment_local_path(&att.id, &dest.to_string_lossy())?;
+        return Ok((att.filename, dest));
+    }
+    if let Some(req) = db.draft_request(&att.message_id)? {
+        use base64::Engine;
+        let idx = att
+            .id
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or("附件索引无效")?;
+        let a = req.attachments.get(idx).ok_or("找不到草稿附件")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(crate::mail::files::attachment_base64(a)?)
+            .map_err(|e| e.to_string())?;
+        let dest = crate::mail::files::write_new(&owned, &att.filename, bytes.as_slice())
+            .map_err(|e| e.to_string())?;
+        db.update_attachment_local_path(&att.id, &dest.to_string_lossy())?;
+        return Ok((att.filename, dest));
+    }
+
+    // Check if account is Gmail / Outlook OAuth to fetch bytes on demand
+    let account = db
+        .get_account(&account_id)?
+        .ok_or_else(|| "找不到所属账号".to_string())?;
+    if account.provider == ProviderKind::Demo {
+        return Err("演示邮箱的示例附件仅包含元数据，连接真实邮箱后可打开或下载原文件".into());
+    }
+
+    let mut secret = load_secret(&account_id)?;
+    let provider_attachment = att
+        .id
+        .strip_prefix(&format!("{}:att:", att.message_id))
+        .unwrap_or(&att.id);
+    let bytes = match (&account.provider, &account.auth_method) {
+        (ProviderKind::Gmail, AuthMethod::Oauth) => {
+            let pmid = provider_msg_id.ok_or_else(|| "缺少 Gmail 消息 ID".to_string())?;
+            let tok =
+                oauth::ensure_fresh_access_token(db, &account_id, &account.provider, &mut secret)
+                    .await?;
+            gmail::download_gmail_attachment(&tok, &pmid, provider_attachment).await?
+        }
+        (ProviderKind::Outlook, AuthMethod::Oauth) => {
+            let pmid = provider_msg_id.ok_or_else(|| "缺少 Outlook 消息 ID".to_string())?;
+            let tok =
+                oauth::ensure_fresh_access_token(db, &account_id, &account.provider, &mut secret)
+                    .await?;
+            graph::download_graph_attachment(&tok, &pmid, provider_attachment).await?
+        }
+        _ => {
+            let (folder, epoch, uid) = db.imap_location(&att.message_id)?;
+            let idx = att
+                .id
+                .rsplit(':')
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("附件编号无效")?;
+            let auth = account.auth_method == AuthMethod::Oauth;
+            let cred = if auth {
+                oauth::ensure_fresh_access_token(db, &account_id, &account.provider, &mut secret)
+                    .await?
+            } else {
+                secret.password.ok_or("缺少账号凭据")?
+            };
+            tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                imap::download_attachment(
+                    &account.server_config,
+                    &account.email,
+                    &cred,
+                    auth,
+                    &folder,
+                    epoch,
+                    uid,
+                    idx,
+                ),
+            )
+            .await
+            .map_err(|_| "下载附件超时")??
+        }
+    };
+    let dest = crate::mail::files::write_new(&owned, &att.filename, bytes.as_slice())
+        .map_err(|e| e.to_string())?;
+    db.update_attachment_local_path(&att.id, &dest.to_string_lossy())?;
+    Ok((att.filename, dest))
+}
+
+pub(crate) async fn stage_message_files(
+    dir: &std::path::Path,
+    db: &Database,
+    msg: &MessageDetail,
+) -> Result<Vec<crate::models::ComposeAttachment>, String> {
+    let mut attachments: Vec<crate::models::ComposeAttachment> = Vec::new();
+    for att in &msg.attachments {
+        let staged = async {
+            let (_, path) = resolve_attachment_file(dir, db, &att.id).await?;
+            tokio::task::spawn_blocking(move || {
+                let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                crate::mail::files::stage_reader(file)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        .await;
+        match staged {
+            Ok(file) => attachments.push(crate::models::ComposeAttachment {
+                filename: att.filename.clone(),
+                mime_type: att.mime_type.clone(),
+                data_base64: String::new(),
+                staged_id: Some(file.staged_id),
+                size: Some(file.size),
+            }),
+            Err(e) => {
+                for a in attachments {
+                    if let Some(id) = a.staged_id {
+                        crate::mail::files::discard_staged(&id);
+                    }
+                }
+                return Err(format!("未能取得原附件「{}」：{e}", att.filename));
+            }
+        }
+    }
+    Ok(attachments)
+}
+
+#[tauri::command]
+pub async fn prepare_forward_attachments(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<Vec<crate::models::ComposeAttachment>, String> {
+    let msg = state
+        .db
+        .get_message_for_security(&message_id)?
+        .ok_or("找不到原邮件")?;
+    stage_message_files(&attachment_dir(&app)?, &state.db, &msg).await
+}
+
+pub(crate) fn open_warning(
+    db: &Database,
+    message_id: &str,
+    target_reason: Option<&str>,
+) -> Result<Option<String>, String> {
+    let verdict = db.local_verdict(message_id)?;
+    let message_reason = (verdict.risk_level == "danger").then_some("这封邮件已被标记为高风险。");
+    let reasons = message_reason
+        .into_iter()
+        .chain(target_reason)
+        .collect::<Vec<_>>();
+    Ok((!reasons.is_empty()).then(|| reasons.join(" ")))
+}
+
+#[tauri::command]
+pub fn preview_mail_link(url: String) -> Result<security::LinkPreview, String> {
+    let target = url::Url::parse(&url).map_err(|_| "链接地址无效")?;
+    Ok(security::link_preview(&target))
+}
+
+#[tauri::command(async)]
+pub fn open_mail_link(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+    url: String,
+    display: String,
+    confirmed: bool,
+) -> Result<Option<String>, String> {
+    let target = url::Url::parse(&url).map_err(|_| "链接地址无效")?;
+    if !matches!(target.scheme(), "https" | "http" | "mailto") {
+        return Err("不支持打开此类型的邮件链接".into());
+    }
+    if !confirmed {
+        let sender = state.db.message_sender(&message_id)?;
+        let reason = security::link_open_warning(&target, &display)
+            .or_else(|| security::brand_action_warning(&target, &display, &sender));
+        let warning = open_warning(&state.db, &message_id, reason)?;
+        if warning.is_some() {
+            return Ok(warning);
+        }
+    }
+    app.opener()
+        .open_url(target.as_str(), None::<&str>)
+        .map_err(|e| e.to_string())?;
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn open_attachment(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    attachment_id: String,
+    confirmed: bool,
+) -> Result<Option<String>, String> {
+    if !confirmed {
+        let (att, _, _) = state
+            .db
+            .get_attachment_for_open(&attachment_id)?
+            .ok_or("未找到该附件记录")?;
+        let warning = open_warning(
+            &state.db,
+            &att.message_id,
+            security::attachment_open_warning(&att.filename, &att.mime_type),
+        )?;
+        if warning.is_some() {
+            return Ok(warning);
+        }
+    }
+    let (filename, path) =
+        resolve_attachment_file(&attachment_dir(&app)?, &state.db, &attachment_id).await?;
+    if !confirmed {
+        use std::io::Read;
+        let mut prefix = Vec::with_capacity(4);
+        std::fs::File::open(&path)
+            .and_then(|file| file.take(4).read_to_end(&mut prefix))
+            .map_err(|e| format!("无法检查附件内容：{e}"))?;
+        if let Some(reason) = security::attachment_content_warning(&prefix) {
+            return Ok(Some(reason.to_string()));
+        }
+    }
+    app.opener()
+        .open_path(path.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("无法打开附件 {filename}: {e}"))?;
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn save_attachment_to_downloads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    attachment_id: String,
+) -> Result<String, String> {
+    let (filename, src) = resolve_attachment_file(&attachment_dir(&app)?, &state.db, &attachment_id).await?;
+    let dl_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("无法定位下载目录: {e}"))?;
+    std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
+
+    let source = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let dest =
+        crate::mail::files::write_new(&dl_dir, &filename, source).map_err(|e| e.to_string())?;
+    Ok(format!("已保存到下载文件夹：{}", dest.display()))
+}
+
+fn sanitize_header_value(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn format_participant_header(p: &Participant) -> String {
+    let email = sanitize_header_value(&p.email);
+    let name = sanitize_header_value(&p.name);
+    if name.is_empty() {
+        email
+    } else if email.is_empty() {
+        name
+    } else {
+        format!("\"{}\" <{}>", name.replace('"', "\\\""), email)
+    }
+}
+
+pub(crate) fn build_rfc822_eml(msg: &MessageDetail) -> String {
+    let dt = chrono::DateTime::<Utc>::from_timestamp_millis(msg.date).unwrap_or_else(Utc::now);
+    let date_header = dt.to_rfc2822();
+    let msg_id = if msg.rfc_message_id.trim().is_empty() {
+        format!("<{}@waftmail.local>", msg.id)
+    } else {
+        sanitize_header_value(&msg.rfc_message_id)
+    };
+
+    let mut headers = Vec::new();
+    headers.push(format!("From: {}", format_participant_header(&msg.from)));
+    if let Some(addresses) = msg.reply_to.as_ref().filter(|a| !a.is_empty()) {
+        let line = addresses.iter().map(format_participant_header).collect::<Vec<_>>().join(", ");
+        headers.push(format!("Reply-To: {line}"));
+    }
+    if !msg.to.is_empty() {
+        let to_line = msg
+            .to
+            .iter()
+            .map(format_participant_header)
+            .collect::<Vec<_>>()
+            .join(", ");
+        headers.push(format!("To: {to_line}"));
+    }
+    if !msg.cc.is_empty() {
+        let cc_line = msg
+            .cc
+            .iter()
+            .map(format_participant_header)
+            .collect::<Vec<_>>()
+            .join(", ");
+        headers.push(format!("Cc: {cc_line}"));
+    }
+    headers.push(format!("Subject: {}", sanitize_header_value(&msg.subject)));
+    headers.push(format!("Date: {date_header}"));
+    headers.push(format!("Message-ID: {msg_id}"));
+    if let Some(ref unsub) = msg.list_unsubscribe {
+        if !unsub.trim().is_empty() {
+            headers.push(format!("List-Unsubscribe: {}", sanitize_header_value(unsub)));
+        }
+    }
+    headers.push("MIME-Version: 1.0".into());
+
+    let has_text = !msg.text_body.trim().is_empty();
+    let has_html = !msg.html_body.trim().is_empty();
+
+    if has_text && has_html {
+        let boundary = format!("----=_WaftmailPart_{}", msg.id.replace('-', ""));
+        headers.push(format!(
+            "Content-Type: multipart/alternative; boundary=\"{boundary}\""
+        ));
+        format!(
+            "{}\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}\r\n\r\n--{boundary}\r\nContent-Type: text/html; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}\r\n\r\n--{boundary}--\r\n",
+            headers.join("\r\n"),
+            msg.text_body,
+            msg.html_body
+        )
+    } else if has_html {
+        headers.push("Content-Type: text/html; charset=\"UTF-8\"".into());
+        headers.push("Content-Transfer-Encoding: 8bit".into());
+        format!("{}\r\n\r\n{}\r\n", headers.join("\r\n"), msg.html_body)
+    } else {
+        headers.push("Content-Type: text/plain; charset=\"UTF-8\"".into());
+        headers.push("Content-Transfer-Encoding: 8bit".into());
+        format!("{}\r\n\r\n{}\r\n", headers.join("\r\n"), msg.text_body)
+    }
+}
+
+#[tauri::command(async)]
+pub fn get_message_raw_source(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<String, String> {
+    let msg = state
+        .db
+        .get_message_for_security(&message_id)?
+        .ok_or_else(|| "未找到该邮件记录".to_string())?;
+    Ok(build_rfc822_eml(&msg))
+}
+
+#[tauri::command(async)]
+pub fn export_message_eml(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<String, String> {
+    let msg = state
+        .db
+        .get_message_for_security(&message_id)?
+        .ok_or_else(|| "未找到该邮件记录".to_string())?;
+    let eml = build_rfc822_eml(&msg);
+    let dl_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("无法定位下载目录: {e}"))?;
+    std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
+
+    let sanitized: String = msg
+        .subject
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim().trim_matches('.');
+    let stem: String = if trimmed.is_empty() {
+        let short: String = msg.id.chars().take(8).collect();
+        format!("message_{short}")
+    } else {
+        trimmed.chars().take(64).collect()
+    };
+
+    let dest = crate::mail::files::write_new(&dl_dir, &format!("{stem}.eml"), eml.as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(format!("已下载邮件到下载文件夹：{}", dest.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn password_connection_requires_a_smtp_configuration_before_any_network_request() {
+        let cfg = ServerConfig {
+            imap_host: "unused.invalid".into(),
+            imap_port: 993,
+            imap_tls: true,
+            ..Default::default()
+        };
+        let result = check_password_connection(&cfg, "fixture@example.invalid", "fixture").await;
+        assert!(!result.ok);
+        assert!(result.message.contains("SMTP"));
+    }
+
+    #[test]
+    fn build_rfc822_eml_includes_headers_and_multipart() {
+        let msg = MessageDetail {
+            reply_to: Some(vec![]),
+            security_analysis: None,
+            id: "msg-123".into(),
+            thread_id: "thr-1".into(),
+            account_id: "acc-1".into(),
+            remote_uid: Some(42),
+            rfc_message_id: "<abc@example.com>".into(),
+            subject: "测试主题 Subject".into(),
+            snippet: "Hello".into(),
+            from: Participant {
+                name: "Alice".into(),
+                email: "alice@example.com".into(),
+            },
+            to: vec![Participant {
+                name: "Bob".into(),
+                email: "bob@example.com".into(),
+            }],
+            cc: vec![],
+            bcc: vec![],
+            date: 1_700_000_000_000,
+            is_unread: false,
+            is_starred: false,
+            is_draft: false,
+            is_spam: false,
+            body_version: None,
+            html_body: "<p>Hello HTML</p>".into(),
+            text_body: "Hello Text".into(),
+            tracker_count: 0,
+            tracker_vendors: vec![],
+            otp_code: None,
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+            attachments: vec![],
+            local_state: None,
+        };
+        let eml = build_rfc822_eml(&msg);
+        assert!(eml.contains("From: \"Alice\" <alice@example.com>"));
+        assert!(eml.contains("To: \"Bob\" <bob@example.com>"));
+        assert!(eml.contains("Subject: 测试主题 Subject"));
+        assert!(eml.contains("Message-ID: <abc@example.com>"));
+        assert!(eml.contains("multipart/alternative"));
+        assert!(eml.contains("Hello Text"));
+        assert!(eml.contains("<p>Hello HTML</p>"));
+    }
+}

@@ -1,0 +1,532 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  applyDarkLuminanceInversion,
+  transformHtmlForDarkMode,
+} from "@/lib/darkFormatter";
+import {
+  applyTranslatedRecord,
+  collectAndWrapParagraphs,
+  providerLabel as formatProviderLabel,
+  restoreDocumentTranslation,
+} from "@/lib/emailTranslator";
+import * as ContextMenu from "@radix-ui/react-context-menu";
+import { toast } from "sonner";
+import { openMailLink } from "@/lib/mailConfirmation";
+import { api } from "@/lib/tauri";
+import { cn } from "@/lib/cn";
+
+interface RenderedLink {
+  href: string;
+  label: string;
+  rects: { left: number; top: number; width: number; height: number }[];
+}
+
+function renderedLinks(doc: Document): RenderedLink[] {
+  const links: RenderedLink[] = [];
+  for (const node of doc.querySelectorAll("a[data-waftmail-link], area[data-waftmail-link]")) {
+    const href = node.getAttribute("data-waftmail-link")!;
+    const visibleText = (node as HTMLElement).innerText?.trim() ?? node.textContent?.trim();
+    const label = visibleText || node.getAttribute("alt") || node.querySelector("img")?.alt || href;
+    const style = doc.defaultView?.getComputedStyle(node);
+    if (style?.visibility === "hidden" || style?.opacity === "0" || style?.pointerEvents === "none") continue;
+    const pictures = Array.from(node.querySelectorAll("img"), (img) => img.getBoundingClientRect());
+    const boxes = pictures.length && !node.textContent?.trim() ? pictures : [...node.getClientRects(), ...pictures];
+    const rects = boxes.filter((r) => r.width > 0 && r.height > 0)
+      .map(({left, top, width, height}) => ({left, top, width, height}));
+    if (rects.length) links.push({href, label, rects});
+  }
+  return links;
+}
+
+export interface EmailTranslationState {
+  status: "idle" | "working" | "done" | "failed";
+  detectedLanguage?: string | null;
+  providerLabel?: string;
+  error?: string | null;
+  translatedCount?: number;
+}
+
+export function SandboxedEmailFrame({
+  html,
+  allowRemoteImages,
+  darken,
+  isDark,
+  declaresDarkScheme,
+  textZoom,
+  messageId,
+  translationTarget,
+  translationNonce = 0,
+  translationForceRefresh = false,
+  translationProvider = "google",
+  onTranslationUpdate,
+}: {
+  html: string;
+  allowRemoteImages: boolean;
+  darken: boolean;
+  isDark: boolean;
+  declaresDarkScheme: boolean;
+  textZoom: number;
+  messageId?: string;
+  translationTarget?: string | null;
+  translationNonce?: number;
+  translationForceRefresh?: boolean;
+  translationProvider?: string;
+  onTranslationUpdate?: (state: EmailTranslationState) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const roRef = useRef<ResizeObserver | null>(null);
+  const quotesExpandedRef = useRef(false);
+  const scaleRef = useRef(1);
+  const lastWidthRef = useRef(0);
+  const translationJobRef = useRef(0);
+  const translationTargetRef = useRef<string | null | undefined>(translationTarget);
+  const translationNonceRef = useRef(translationNonce);
+  const translationForceRef = useRef(translationForceRefresh);
+  const translationProviderRef = useRef(translationProvider);
+  const messageIdRef = useRef(messageId);
+  const onTranslationUpdateRef = useRef(onTranslationUpdate);
+
+  translationTargetRef.current = translationTarget;
+  translationNonceRef.current = translationNonce;
+  translationForceRef.current = translationForceRefresh;
+  translationProviderRef.current = translationProvider;
+  messageIdRef.current = messageId;
+  onTranslationUpdateRef.current = onTranslationUpdate;
+
+  const [links, setLinks] = useState<RenderedLink[]>([]);
+  const [hoveredHref, setHoveredHref] = useState("");
+  const [focusedHref, setFocusedHref] = useState("");
+  const activeHref = hoveredHref || focusedHref;
+  const previewId = useId();
+  const [lastPreview, setLastPreview] = useState<{
+    href: string;
+    value: Awaited<ReturnType<typeof api.previewMailLink>>;
+  } | null>(null);
+  const preview = lastPreview?.href === activeHref ? lastPreview.value : null;
+  useEffect(() => {
+    setHoveredHref("");
+    setFocusedHref("");
+  }, [messageId, html]);
+  useEffect(() => {
+    let current = true;
+    if (activeHref) void api.previewMailLink(activeHref).then((value) => {
+      if (current) setLastPreview({ href: activeHref, value });
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [activeHref]);
+  const menuLink = useRef<RenderedLink | null>(null);
+  const [height, setHeight] = useState(140);
+  const [quotesExpanded, setQuotesExpanded] = useState(false);
+  // Height changes animate only after the first measurement, so a freshly opened mail
+  // appears at its real size instead of visibly growing from the placeholder height.
+  const [settled, setSettled] = useState(false);
+
+  const isDarkActive = darken && isDark;
+  // When user disables "调暗邮件" while app is dark, render email on a true light paper card
+  const isLightPaperInDark = isDark && !darken && !declaresDarkScheme;
+
+  const preparedHtml = useMemo(() => {
+    if (isDarkActive) {
+      return transformHtmlForDarkMode(html, declaresDarkScheme);
+    }
+    return html;
+  }, [html, isDarkActive, declaresDarkScheme]);
+
+  // Never rebuild srcDoc when toggling quotes — keeps iframe zero-flash!
+  const srcDoc = useMemo(() => {
+    const bodyBg = isLightPaperInDark ? "#ffffff" : "transparent";
+    const bodyPadding = isLightPaperInDark ? "18px 20px" : "2px 0";
+    const textColor = isDarkActive ? "#eceef2" : "#18181c";
+    const linkColor = isDarkActive ? "#7cb3ff" : "#1d4ed8";
+
+    return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob: ${allowRemoteImages ? "https:" : ""}; font-src data:; media-src 'none'; frame-src 'none'; form-action 'none';">
+<base target="_blank">
+<style>
+  html, body {
+    margin: 0;
+    padding: ${bodyPadding};
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: hidden;
+    background: ${bodyBg};
+    color: ${textColor};
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    font-size: ${Math.round(14.5 * textZoom * 10) / 10}px;
+    line-height: 1.7;
+    word-wrap: break-word;
+    -webkit-font-smoothing: auto;
+  }
+  font.waftmail-tr { font: inherit; color: inherit; }
+  table { max-width: 100%; }
+  img { max-width: 100%; border-radius: 6px; }
+  img:not([height]) { height: auto; }
+  a { color: ${linkColor}; text-decoration: none; }
+  [data-waftmail-link] { cursor: pointer; }
+  a:hover { text-decoration: underline; }
+  pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .waftmail-quote-block { display: none; }
+  html.waftmail-quotes-open .waftmail-quote-block { display: block; margin-top: 12px; }
+</style>
+</head>
+<body>${preparedHtml}</body>
+</html>`;
+  }, [
+    preparedHtml,
+    allowRemoteImages,
+    isDarkActive,
+    isLightPaperInDark,
+    textZoom,
+  ]);
+
+  const measureHeight = useCallback((doc: Document) => {
+    if (!doc.body || doc !== iframeRef.current?.contentDocument) return;
+    const nextLinks = renderedLinks(doc);
+    setLinks((old) => JSON.stringify(old) === JSON.stringify(nextLinks) ? old : nextLinks);
+    // Measure body rather than documentElement so shrinking translated text contracts iframe cleanly
+    const rectHeight = doc.body.getBoundingClientRect().height;
+    const scaledScroll = doc.body.scrollHeight * scaleRef.current;
+    const next = Math.max(40, Math.ceil(Math.max(rectHeight, scaledScroll)) + 16);
+    setHeight((prev) => (Math.abs(prev - next) >= 2 ? next : prev));
+  }, []);
+
+  const recomputeScale = useCallback(
+    (doc: Document) => {
+      const iframe = iframeRef.current;
+      const container = containerRef.current;
+      if (!doc.body || !iframe) return;
+
+      const availWidth = container?.clientWidth || iframe.clientWidth || 680;
+      lastWidthRef.current = availWidth;
+
+      doc.documentElement.style.zoom = "1";
+      const naturalWidth = Math.max(
+        doc.body.scrollWidth,
+        doc.documentElement.scrollWidth
+      );
+      const scale =
+        availWidth > 120 && naturalWidth > availWidth + 4
+          ? Math.max(0.55, availWidth / naturalWidth)
+          : 1;
+      scaleRef.current = scale;
+      doc.documentElement.style.zoom = String(scale);
+      measureHeight(doc);
+    },
+    [measureHeight]
+  );
+
+  const runLiveTranslation = useCallback(
+    async (
+      doc: Document,
+      targetLang: string | null | undefined,
+      forceRefresh: boolean
+    ) => {
+      const jobId = ++translationJobRef.current;
+
+      if (!targetLang) {
+        const restored = restoreDocumentTranslation(doc);
+        if (restored) {
+          recomputeScale(doc);
+        }
+        onTranslationUpdateRef.current?.({ status: "idle" });
+        return;
+      }
+
+      const records = collectAndWrapParagraphs(doc, targetLang);
+      const activeProviderLabel = formatProviderLabel(
+        translationProviderRef.current
+      );
+
+      if (records.length === 0) {
+        onTranslationUpdateRef.current?.({
+          status: "done",
+          providerLabel: activeProviderLabel,
+          translatedCount: 0,
+        });
+        return;
+      }
+
+      onTranslationUpdateRef.current?.({
+        status: "working",
+        providerLabel: activeProviderLabel,
+      });
+
+      const isLlm =
+        translationProviderRef.current === "ai" ||
+        translationProviderRef.current === "custom_llm";
+      const batchSize = isLlm ? 12 : 30;
+      let detectedLanguage: string | null = null;
+      let resolvedLabel = activeProviderLabel;
+      let failedCount = 0;
+      let firstError: string | null = null;
+
+      for (let start = 0; start < records.length; start += batchSize) {
+        if (jobId !== translationJobRef.current) return;
+        const slice = records.slice(start, start + batchSize);
+        try {
+          const res = await api.translateSegments({
+            messageId: messageIdRef.current || "inline-mail",
+            targetLang,
+            segments: slice.map((r) => r.html),
+            forceRefresh,
+          });
+          if (jobId !== translationJobRef.current) return;
+          if (!detectedLanguage && res.detectedLanguage) {
+            detectedLanguage = res.detectedLanguage;
+          }
+          if (res.providerLabel) {
+            resolvedLabel = res.providerLabel;
+          }
+          res.translations.forEach((tr, idx) => {
+            const rec = slice[idx];
+            if (rec && tr && tr.trim().length > 0) {
+              applyTranslatedRecord(doc, rec, tr);
+            }
+          });
+          measureHeight(doc);
+        } catch (err) {
+          if (jobId !== translationJobRef.current) return;
+          failedCount += 1;
+          if (!firstError) firstError = String(err);
+        }
+      }
+
+      if (jobId !== translationJobRef.current) return;
+      recomputeScale(doc);
+
+      if (failedCount > 0 && failedCount === Math.ceil(records.length / batchSize)) {
+        restoreDocumentTranslation(doc);
+        recomputeScale(doc);
+        onTranslationUpdateRef.current?.({
+          status: "failed",
+          providerLabel: resolvedLabel,
+          error: firstError || "翻译失败，请重试",
+        });
+      } else {
+        onTranslationUpdateRef.current?.({
+          status: "done",
+          detectedLanguage,
+          providerLabel: resolvedLabel,
+          translatedCount: records.length,
+          error: firstError,
+        });
+      }
+    },
+    [measureHeight, recomputeScale]
+  );
+
+  const attachDocument = useCallback(() => {
+    const iframe = iframeRef.current;
+    const doc = iframe?.contentDocument;
+    if (!doc || !doc.body || !doc.body.childNodes.length) return false;
+
+    if (doc.documentElement.dataset.waftmailBound !== "1") {
+      doc.documentElement.dataset.waftmailBound = "1";
+
+      if (isDarkActive) {
+        applyDarkLuminanceInversion(doc, declaresDarkScheme);
+      }
+
+      doc.documentElement.classList.toggle(
+        "waftmail-quotes-open",
+        quotesExpandedRef.current
+      );
+
+      recomputeScale(doc);
+
+      const imgs = Array.from(doc.querySelectorAll("img"));
+      for (const img of imgs) {
+        if (!img.complete) {
+          img.addEventListener("load", () => measureHeight(doc), { once: true });
+          img.addEventListener("error", () => measureHeight(doc), { once: true });
+        }
+      }
+
+      roRef.current?.disconnect();
+      const ro = new ResizeObserver((entries) => {
+        const containerWidth = containerRef.current?.clientWidth || 0;
+        const widthChanged =
+          entries.some((e) => e.target === containerRef.current) &&
+          Math.abs(containerWidth - lastWidthRef.current) >= 4;
+        if (widthChanged) {
+          recomputeScale(doc);
+        } else {
+          measureHeight(doc);
+        }
+      });
+      ro.observe(doc.body);
+      if (containerRef.current) {
+        ro.observe(containerRef.current);
+      }
+      roRef.current = ro;
+
+      if (translationTargetRef.current) {
+        void runLiveTranslation(
+          doc,
+          translationTargetRef.current,
+          translationForceRef.current
+        );
+      }
+    } else {
+      measureHeight(doc);
+    }
+    return true;
+  }, [
+    isDarkActive,
+    declaresDarkScheme,
+    measureHeight,
+    recomputeScale,
+    runLiveTranslation,
+  ]);
+
+  useEffect(() => {
+    quotesExpandedRef.current = false;
+    setLinks([]);
+    menuLink.current = null;
+    setQuotesExpanded(false);
+    setSettled(false);
+    scaleRef.current = 1;
+    translationJobRef.current += 1;
+
+    const raf = window.requestAnimationFrame(() => {
+      attachDocument();
+    });
+    const timers = [30, 120, 350, 900].map((ms) =>
+      window.setTimeout(() => {
+        if (attachDocument() && ms >= 350) setSettled(true);
+      }, ms)
+    );
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      timers.forEach((t) => window.clearTimeout(t));
+      roRef.current?.disconnect();
+      translationJobRef.current += 1;
+    };
+  }, [srcDoc, attachDocument]);
+
+  useEffect(() => {
+    const doc = iframeRef.current?.contentDocument;
+    if (!doc || doc.documentElement?.dataset.waftmailBound !== "1") return;
+    void runLiveTranslation(doc, translationTarget, translationForceRefresh);
+  }, [
+    translationTarget,
+    translationNonce,
+    translationForceRefresh,
+    runLiveTranslation,
+  ]);
+
+  useEffect(() => {
+    quotesExpandedRef.current = quotesExpanded;
+    const doc = iframeRef.current?.contentDocument;
+    if (!doc) return;
+    doc.documentElement.classList.toggle("waftmail-quotes-open", quotesExpanded);
+    measureHeight(doc);
+  }, [quotesExpanded, measureHeight]);
+
+  const hasQuoteMarker = html.includes("waftmail-quote-block");
+  const activate = (link: RenderedLink) => {
+    if (messageId) void openMailLink(messageId, link.href, link.label);
+  };
+  const linkAtPointer = (link: RenderedLink, x: number, y: number) => {
+    const frame = iframeRef.current;
+    const doc = frame?.contentDocument;
+    if (!frame || !doc) return false;
+    const bounds = frame.getBoundingClientRect();
+    const target = doc.elementFromPoint(x - bounds.left, y - bounds.top)?.closest("a[data-waftmail-link],area[data-waftmail-link]");
+    if (target?.getAttribute("data-waftmail-link") === link.href) return true;
+    // An image, translation or layout change may have moved the original link.
+    measureHeight(doc);
+    return false;
+  };
+
+  return (
+    <div ref={containerRef} className="w-full min-w-0">
+      <div className="relative isolate">
+      <iframe
+        ref={iframeRef}
+        title="email-body"
+        srcDoc={srcDoc}
+        onLoad={() => {
+          const doc = iframeRef.current?.contentDocument;
+          if (!doc) return;
+          if (!attachDocument()) return;
+          recomputeScale(doc);
+        }}
+        sandbox="allow-same-origin"
+        scrolling="no"
+        style={{ height: `${height}px` }}
+        className={cn(
+          "w-full border-0 block opacity-100",
+          settled &&
+            "transition-[height] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]",
+          isLightPaperInDark
+            ? "rounded-xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.28)]"
+            : "bg-transparent"
+        )}
+      />
+      {/* WebKit blocks script callbacks inside script-disabled mail. The app owns the clickable
+          rectangles while the actual message remains in its sandbox. */}
+      <ContextMenu.Root>
+        <ContextMenu.Trigger asChild>
+          <div className="pointer-events-none absolute inset-0 overflow-hidden">
+            {links.flatMap((link, index) => link.rects.map((rect, part) => (
+              <button type="button" role="link" key={index + "-" + part} aria-label={link.label}
+                aria-describedby={activeHref === link.href && preview ? previewId : undefined}
+                onMouseEnter={() => setHoveredHref(link.href)} onMouseLeave={() => setHoveredHref("")}
+                onFocus={() => setFocusedHref(link.href)} onBlur={() => setFocusedHref("")}
+                title={link.href} tabIndex={part === 0 ? 0 : -1} aria-hidden={part !== 0 || undefined}
+                className="absolute cursor-pointer pointer-events-auto bg-transparent border-0 p-0 focus-visible:outline-2 focus-visible:outline-[var(--waftmail-accent)]"
+                style={rect}
+                onClick={(e) => {
+                  if (!e.detail || linkAtPointer(link, e.clientX, e.clientY)) activate(link);
+                }}
+                onAuxClick={(e) => {
+                  if (e.button !== 1) return;
+                  e.preventDefault();
+                  if (linkAtPointer(link, e.clientX, e.clientY)) activate(link);
+                }}
+                onContextMenu={(e) => {
+                  if (linkAtPointer(link, e.clientX, e.clientY)) menuLink.current = link;
+                  else e.preventDefault();
+                }}
+              />
+            )))}
+          </div>
+        </ContextMenu.Trigger>
+        <ContextMenu.Portal>
+          <ContextMenu.Content className="waftmail-dropdown-menu z-[230] min-w-32 rounded-xl p-1.5 text-sm">
+            <ContextMenu.Item className="rounded-md px-2 py-1 outline-none focus:bg-[var(--waftmail-wash)]"
+              onSelect={() => { if (menuLink.current) activate(menuLink.current); }}>打开链接</ContextMenu.Item>
+            <ContextMenu.Item className="rounded-md px-2 py-1 outline-none focus:bg-[var(--waftmail-wash)]"
+              onSelect={() => {
+                if (menuLink.current) void navigator.clipboard.writeText(menuLink.current.href)
+                  .then(() => toast.success("链接地址已复制")).catch((e) => toast.error(String(e)));
+              }}>复制链接地址</ContextMenu.Item>
+          </ContextMenu.Content>
+        </ContextMenu.Portal>
+      </ContextMenu.Root>
+      </div>
+      {activeHref && preview && (
+        <div id={previewId} role="status" dir="ltr" className="pointer-events-none fixed bottom-3 right-3 z-[220] max-w-[min(75vw,40rem)] break-all rounded-md border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-3 py-1.5 text-xs text-[var(--waftmail-ink)] shadow">
+          {preview.via && <span>经 {preview.via} · </span>}
+          {preview.unknownDestination ? "最终网站未知" : <><strong>{preview.site}</strong>{preview.host !== preview.site && `（${preview.host}）`}</>}
+        </div>
+      )}
+      {hasQuoteMarker && (
+        <button
+          type="button"
+          onClick={() => setQuotesExpanded((v) => !v)}
+          className="mt-2 inline-flex items-center gap-1 rounded-full border border-[var(--waftmail-border)] bg-[var(--waftmail-wash)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--waftmail-ink-2)] hover:bg-[var(--waftmail-wash-strong)] press-scale cursor-default"
+        >
+          <span>{quotesExpanded ? "收起引用内容" : "··· 展开历史引用"}</span>
+        </button>
+      )}
+    </div>
+  );
+}

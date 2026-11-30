@@ -1,0 +1,236 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import type {
+  Account,
+  AiConfig,
+  AiPolishRequest,
+  AiPolishResponse,
+  AiReplyRequest,
+  AiReplyResponse,
+  AiTestResult,
+  AppSettings,
+  AutoconfigResult,
+  ComposeRequest,
+  ContactSuggestion,
+  Folder,
+  MessageBody,
+  ProviderKind,
+  ProviderPreset,
+  SaveAiConfigRequest,
+  SaveTranslationConfigRequest,
+  SearchResultItem,
+  SecurityAnalysis,
+  SenderDomainAuth,
+  SendResponse,
+  StagedAttachment,
+  ServerConfig,
+  SyncDataChange,
+  SyncStatusPayload,
+  TestConnectionResult,
+  ThreadAction,
+  ThreadCursor,
+  ThreadDetail,
+  ThreadSummary,
+  TranslateSegmentsRequest,
+  TranslateSegmentsResponse,
+  TranslationConfig,
+  TranslationTestResult,
+} from "@/types/mail";
+
+export interface StartupIssue {
+  stage: string;
+  detail: string;
+  databasePath?: string | null;
+}
+
+export const api = {
+  getStartupIssue: () => invoke<StartupIssue | null>("get_startup_issue"),
+  listProviderPresets: () => invoke<ProviderPreset[]>("list_provider_presets"),
+  discoverAutoconfig: (email: string) =>
+    invoke<AutoconfigResult>("discover_email_autoconfig", { email }),
+  testImapConnection: (
+    serverConfig: ServerConfig,
+    email: string,
+    password: string
+  ) =>
+    invoke<TestConnectionResult>("test_imap_connection", {
+      serverConfig,
+      email,
+      password,
+    }),
+  addPasswordAccount: (req: {
+    provider: ProviderKind;
+    email: string;
+    displayName?: string;
+    password: string;
+    color?: string;
+    serverConfig: ServerConfig;
+  }) => invoke<Account>("add_password_account", { req }),
+  startOAuthAccount: (
+    provider: ProviderKind,
+    clientId: string,
+    color?: string,
+    reauthorizeId?: string
+  ) =>
+    invoke<Account>("start_oauth_account", { provider, clientId, color, reauthorizeId }),
+  listAccounts: () => invoke<Account[]>("list_accounts"),
+  updateAccountProfile: (
+    accountId: string,
+    displayName: string,
+    color: string,
+    signature: string
+  ) =>
+    invoke<void>("update_account_profile", {
+      accountId,
+      displayName,
+      color,
+      signature,
+    }),
+  reviewSyncOps: () =>
+    invoke<
+      Array<{
+        id: string;
+        accountId: string;
+        subject: string;
+        action: string;
+        reason: string;
+      }>
+    >("review_sync_ops"),
+  dismissReviewOp: (opId: string) =>
+    invoke<void>("dismiss_review_op", { opId }),
+  accountRemovalCounts: (accountId: string) =>
+    invoke<[number, number, number]>("account_removal_counts", { accountId }),
+  removeAccount: (accountId: string) =>
+    invoke<void>("remove_account", { accountId }),
+  listFolders: (accountId?: string | null) =>
+    invoke<Folder[]>("list_folders", { accountId: accountId ?? null }),
+  updateFolderMeta: (
+    folderId: string,
+    color?: string | null,
+    isPinned?: boolean | null
+  ) =>
+    invoke<void>("update_folder_meta", {
+      folderId,
+      color: color ?? null,
+      isPinned: isPinned ?? null,
+    }),
+  listThreads: (params: {
+    accountId?: string | null;
+    folderRole: string;
+    folderId?: string | null;
+    onlyUnread: boolean;
+    hasAttachment: boolean;
+    limit?: number;
+    before?: ThreadCursor;
+  }) =>
+    invoke<ThreadSummary[]>("list_threads", {
+      accountId: params.accountId ?? null,
+      folderRole: params.folderRole,
+      folderId: params.folderId ?? null,
+      onlyUnread: params.onlyUnread,
+      hasAttachment: params.hasAttachment,
+      limit: params.limit ?? 150,
+      before: params.before ?? null,
+    }),
+  getThreadDetail: (threadId: string, spam = false) =>
+    invoke<ThreadDetail | null>("get_thread_detail", { threadId, spam }),
+  getMessageBody: (messageId: string, bodyVersion: number) =>
+    invoke<MessageBody | null>("get_message_body", { messageId, bodyVersion }),
+  setMessageSpam: (messageId: string, spam: boolean) =>
+    invoke<void>("set_message_spam", { messageId, spam }),
+  undoMessageSpam: (messageId: string) =>
+    invoke<boolean>("undo_message_spam", { messageId }),
+  mutateThreads: (req: {
+    threadIds: string[];
+    action: ThreadAction;
+    targetFolderId?: string | null;
+    snoozeUntil?: number | null;
+  }, spamScope = false) => invoke<void>("mutate_threads", { req, spamScope }),
+  syncAccount: (accountId?: string | null) =>
+    invoke<number>("sync_account", { accountId: accountId ?? null }),
+  searchMessages: (req: {
+    query: string;
+    accountId?: string | null;
+    onlyUnread: boolean;
+    hasAttachment: boolean;
+    limit?: number;
+  }) => invoke<SearchResultItem[]>("search_messages", { req }),
+  suggestContacts: (query: string) =>
+    invoke<ContactSuggestion[]>("suggest_contacts", { query }),
+  sendMessage: (req: ComposeRequest) =>
+    invoke<SendResponse>("send_message", { req }),
+  allowImageSender: (senderEmail: string) =>
+    invoke<void>("allow_image_sender", { senderEmail }),
+  revokeImageSender: (senderEmail: string) =>
+    invoke<void>("revoke_image_sender", { senderEmail }),
+  listAllowedImageSenders: () =>
+    invoke<string[]>("list_allowed_image_senders"),
+  getSettings: () => invoke<AppSettings>("get_settings"),
+  saveSettings: (settings: AppSettings) =>
+    invoke<void>("save_settings", { settings }),
+  getCacheStats: () => invoke<[number, number]>("get_cache_stats"),
+  getCachedSecurityAnalysis: (messageId: string) =>
+    invoke<SecurityAnalysis | null>("get_cached_security_analysis", {
+      messageId,
+    }),
+  verifySenderDomain: (messageId: string) =>
+    invoke<SenderDomainAuth>("verify_sender_domain", { messageId }),
+  analyzeEmailSecurity: (
+    messageId: string,
+    forceRefresh = false,
+    useAi?: boolean
+  ) =>
+    invoke<SecurityAnalysis>("analyze_email_security", {
+      messageId,
+      forceRefresh,
+      useAi: useAi ?? null,
+    }),
+  getAiConfig: () => invoke<AiConfig>("get_ai_config"),
+  saveAiConfig: (req: SaveAiConfigRequest) =>
+    invoke<AiConfig>("save_ai_config", { req }),
+  testAiConnection: (req: SaveAiConfigRequest) =>
+    invoke<AiTestResult>("test_ai_connection", { req }),
+  aiGenerateReply: (req: AiReplyRequest) =>
+    invoke<AiReplyResponse>("ai_generate_reply", { req }),
+  aiPolishDraft: (req: AiPolishRequest) =>
+    invoke<AiPolishResponse>("ai_polish_draft", { req }),
+  getTranslationConfig: () =>
+    invoke<TranslationConfig>("get_translation_config"),
+  saveTranslationConfig: (req: SaveTranslationConfigRequest) =>
+    invoke<TranslationConfig>("save_translation_config", { req }),
+  testTranslationConfig: (req: SaveTranslationConfigRequest) =>
+    invoke<TranslationTestResult>("test_translation_config", { req }),
+  translateSegments: (req: TranslateSegmentsRequest) =>
+    invoke<TranslateSegmentsResponse>("translate_segments", { req }),
+  clearTranslationCache: () => invoke<number>("clear_translation_cache"),
+  stageAttachment: (dataBase64: string) =>
+    invoke<StagedAttachment>("stage_attachment", { dataBase64 }),
+  saveDraft: (req: ComposeRequest, notify = true) =>
+    invoke<string>("save_draft", { req, notify }),
+  queueDelivery: (req: ComposeRequest, delaySeconds: number) =>
+    invoke<string>("queue_delivery", { req, delaySeconds }),
+  editLocalDraft: (id: string, confirmUncertain = false) =>
+    invoke<ComposeRequest | null>("edit_local_draft", { id, confirmUncertain }),
+  onDelivery: (cb: (result: SendResponse) => void) =>
+    listen<SendResponse>("waftmail://delivery", (event) => cb(event.payload)),
+  openAttachment: (attachmentId: string, confirmed: boolean) =>
+    invoke<string | null>("open_attachment", { attachmentId, confirmed }),
+  previewMailLink: (url: string) =>
+    invoke<{ host: string; site: string; via: string | null; unknownDestination: boolean }>("preview_mail_link", { url }),
+  openMailLink: (messageId: string, url: string, display: string, confirmed: boolean) =>
+    invoke<string | null>("open_mail_link", { messageId, url, display, confirmed }),
+  prepareForwardAttachments: (messageId: string) =>
+    invoke<ComposeRequest["attachments"]>("prepare_forward_attachments", { messageId }),
+  saveAttachmentToDownloads: (attachmentId: string) =>
+    invoke<string>("save_attachment_to_downloads", { attachmentId }),
+  exportMessageEml: (messageId: string) =>
+    invoke<string>("export_message_eml", { messageId }),
+  getMessageRawSource: (messageId: string) =>
+    invoke<string>("get_message_raw_source", { messageId }),
+  openExternalUrl: (url: string) => openUrl(url),
+  onSyncStatus: (cb: (payload: SyncStatusPayload) => void): Promise<UnlistenFn> =>
+    listen<SyncStatusPayload>("waftmail://sync-status", (e) => cb(e.payload)),
+  onDataChanged: (cb: (change: SyncDataChange | null) => void): Promise<UnlistenFn> =>
+    listen<SyncDataChange | null>("waftmail://data-changed", (e) => cb(e.payload)),
+};

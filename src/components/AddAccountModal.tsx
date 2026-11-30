@@ -1,0 +1,788 @@
+import { useEffect, useState } from "react";
+import { AnimatePresence, motion, type Variants } from "motion/react";
+import {
+  X,
+  CheckCircle2,
+  AlertCircle,
+  Sparkles,
+  ArrowLeft,
+  Shield,
+  ChevronRight,
+  ChevronDown,
+  ExternalLink,
+  Loader2,
+} from "lucide-react";
+import { toast } from "sonner";
+import { useWaftmailSelect } from "@/store/useWaftmailStore";
+import { PressButton } from "@/components/motion/PressButton";
+import { ModalDialog } from "@/components/ModalDialog";
+import { ProviderIcon } from "@/components/ProviderIcon";
+import {
+  EASE_APPLE,
+  SPRING_SNAPPY,
+} from "@/lib/motion";
+import { api } from "@/lib/tauri";
+import type { ProviderKind, ProviderPreset } from "@/types/mail";
+import { cn } from "@/lib/cn";
+
+const SHORT_LABELS: Partial<Record<ProviderKind, { title: string; sub?: string }>> = {
+  gmail: { title: "Gmail", sub: "Google Workspace" },
+  outlook: { title: "Outlook", sub: "Microsoft 365" },
+  icloud: { title: "iCloud" },
+  qq: { title: "QQ 邮箱" },
+  netease163: { title: "网易 163" },
+  netease126: { title: "网易 126" },
+  fastmail: { title: "Fastmail" },
+  yahoo: { title: "Yahoo" },
+  zoho: { title: "Zoho" },
+  exmailQq: { title: "腾讯企业邮" },
+  aliyunQiye: { title: "阿里企业邮" },
+  feishu: { title: "飞书邮箱" },
+};
+
+const PROVIDER_HELP_URLS: Partial<Record<ProviderKind, string>> = {
+  gmail: "https://myaccount.google.com/apppasswords",
+  icloud: "https://account.apple.com/account/manage",
+  qq: "https://wx.mail.qq.com/account",
+  netease163: "https://mail.163.com",
+  netease126: "https://mail.126.com",
+  fastmail: "https://app.fastmail.com/settings/security/integrations",
+  yahoo: "https://login.yahoo.com/account/security",
+  zoho: "https://www.zoho.com/mail/help/imap-access.html",
+  exmailQq: "https://exmail.qq.com",
+};
+
+const stepVariants: Variants = {
+  enter: (dir: number) => ({
+    opacity: 0,
+    x: dir > 0 ? 22 : -22,
+  }),
+  center: {
+    opacity: 1,
+    x: 0,
+    transition: { duration: 0.18, ease: EASE_APPLE },
+  },
+  exit: (dir: number) => ({
+    opacity: 0,
+    x: dir > 0 ? -18 : 18,
+    transition: { duration: 0.13, ease: EASE_APPLE },
+  }),
+};
+
+export function AddAccountModal() {
+  const { addAccountOpen, setAddAccountOpen, presets, refreshAll } = useWaftmailSelect(
+    "addAccountOpen",
+    "setAddAccountOpen",
+    "presets",
+    "refreshAll"
+  );
+
+  const [selectedPreset, setSelectedPreset] = useState<ProviderPreset | null>(
+    null
+  );
+  const [stepDir, setStepDir] = useState<1 | -1>(1);
+  const [authTab, setAuthTab] = useState<"password" | "oauth">("password");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [oauthClientId, setOauthClientId] = useState("");
+  const [showOAuthAdvanced, setShowOAuthAdvanced] = useState(false);
+  const [zohoServer, setZohoServer] = useState("standard");
+  const [imapHost, setImapHost] = useState("");
+  const [imapPort, setImapPort] = useState(993);
+  const [imapTls, setImapTls] = useState(true);
+  const [smtpHost, setSmtpHost] = useState("");
+  const [smtpPort, setSmtpPort] = useState(465);
+  const [smtpTls, setSmtpTls] = useState("tls");
+  const [needsImapId, setNeedsImapId] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [color, setColor] = useState("#0088FF");
+  const [testing, setTesting] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!addAccountOpen) {
+      setSelectedPreset(null);
+      setStepDir(1);
+      setEmail("");
+      setPassword("");
+      setOauthClientId("");
+      setShowOAuthAdvanced(false);
+      setShowAdvanced(false);
+      setTesting(false);
+      setSubmitting(false);
+      setTestResult(null);
+    }
+  }, [addAccountOpen]);
+
+  useEffect(() => {
+    if (selectedPreset?.id !== "netease126") return;
+    const useYeah = email.trim().toLowerCase().endsWith("@yeah.net");
+    setImapHost((current) =>
+      current === "imap.126.com" || current === "imap.yeah.net"
+        ? (useYeah ? "imap.yeah.net" : "imap.126.com")
+        : current
+    );
+    setSmtpHost((current) =>
+      current === "smtp.126.com" || current === "smtp.yeah.net"
+        ? (useYeah ? "smtp.yeah.net" : "smtp.126.com")
+        : current
+    );
+  }, [email, selectedPreset?.id]);
+
+  const oauthPresets = presets.filter((p) => p.authMethod === "oauth");
+  const gridPresets = presets.filter(
+    (p) => p.authMethod !== "oauth" && p.id !== "customImap"
+  );
+  const customPreset = presets.find((p) => p.id === "customImap") ?? null;
+
+  const choosePreset = (p: ProviderPreset) => {
+    setStepDir(1);
+    setSelectedPreset(p);
+    setAuthTab(p.authMethod === "oauth" && (p.id !== "gmail" || p.oauthConfigured) ? "oauth" : "password");
+    setOauthClientId("");
+    setShowOAuthAdvanced(!p.oauthConfigured);
+    setZohoServer("standard");
+    setImapHost(p.imapHost);
+    setImapPort(p.imapPort);
+    setImapTls(p.imapTls);
+    setSmtpHost(p.smtpHost);
+    setSmtpPort(p.smtpPort);
+    setSmtpTls(p.smtpTls);
+    setNeedsImapId(p.needsImapId);
+    setShowAdvanced(p.id === "customImap");
+    setColor(p.accentColor);
+    setTestResult(null);
+  };
+
+  const chooseZohoServer = (server: string) => {
+    setZohoServer(server);
+    setImapHost(server === "custom" ? "" : server === "organization" ? "imappro.zoho.com" : "imap.zoho.com");
+    setSmtpHost(server === "custom" ? "" : server === "organization" ? "smtppro.zoho.com" : "smtp.zoho.com");
+    setImapPort(993);
+    setSmtpPort(465);
+    setImapTls(true);
+    setSmtpTls("tls");
+    setShowAdvanced(server === "custom");
+    setTestResult(null);
+  };
+
+  const goBack = () => {
+    setStepDir(-1);
+    setSelectedPreset(null);
+  };
+
+  const handleAutoconfig = async () => {
+    if (!email.includes("@")) return;
+    const res = await api.discoverAutoconfig(email);
+    setImapHost(res.imapHost);
+    setImapPort(res.imapPort);
+    setImapTls(res.imapTls);
+    setSmtpHost(res.smtpHost);
+    setSmtpPort(res.smtpPort);
+    setSmtpTls(res.smtpTls);
+    toast.success(
+      res.found
+        ? `已自动发现 ${res.imapHost} 配置 (${res.source})`
+        : "未发现公开 Autoconfig，已填入常规猜测地址"
+    );
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await api.testImapConnection(
+        {
+          imapHost,
+          imapPort,
+          imapTls,
+          smtpHost,
+          smtpPort,
+          smtpTls,
+          needsImapId,
+          oauthClientId: null,
+        },
+        email,
+        password
+      );
+      setTestResult({ ok: res.ok, message: res.message });
+    } catch (e) {
+      setTestResult({ ok: false, message: String(e) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleAddPassword = async () => {
+    if (!selectedPreset) return;
+    setSubmitting(true);
+    setTestResult(null);
+    const trimmedEmail = email.trim();
+    const trimmedPassword = password.trim();
+    try {
+      await api.addPasswordAccount({
+        provider: selectedPreset.id,
+        email: trimmedEmail,
+        password: trimmedPassword,
+        color,
+        serverConfig: {
+          imapHost: imapHost.trim(),
+          imapPort,
+          imapTls,
+          smtpHost: smtpHost.trim(),
+          smtpPort,
+          smtpTls,
+          needsImapId,
+          oauthClientId: null,
+        },
+      });
+      await refreshAll();
+      toast.success(`已添加邮箱 ${trimmedEmail}，正在后台同步`);
+      setAddAccountOpen(false);
+      setSelectedPreset(null);
+      setEmail("");
+      setPassword("");
+    } catch (e) {
+      const msg = String(e);
+      setTestResult({ ok: false, message: msg });
+      toast.error(msg);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleOAuth = async () => {
+    if (!selectedPreset) return;
+    if (!selectedPreset.oauthConfigured && !oauthClientId.trim()) return;
+    setSubmitting(true);
+    try {
+      const acc = await api.startOAuthAccount(
+        selectedPreset.id,
+        oauthClientId.trim(),
+        color
+      );
+      await refreshAll();
+      toast.success(`OAuth2 授权成功：${acc.email}`);
+      setAddAccountOpen(false);
+      setSelectedPreset(null);
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <ModalDialog
+      open={addAccountOpen}
+      onOpenChange={setAddAccountOpen}
+      label={selectedPreset ? `连接 ${selectedPreset.name}` : "添加邮箱账号"}
+      backdropClassName="z-[225] bg-black/35"
+      panelClassName="w-full max-w-[540px] max-h-[86vh] flex flex-col overflow-hidden rounded-2xl border border-[var(--waftmail-border)] bg-[var(--waftmail-modal-bg)] shadow-[var(--waftmail-modal-shadow)]"
+    >
+            {/* Modal Header */}
+            <div className="h-12 px-4 flex items-center justify-between border-b border-[var(--waftmail-border-subtle)] shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                {selectedPreset ? (
+                  <>
+                    <PressButton size="icon" tooltip="返回服务商列表" onClick={goBack}>
+                      <ArrowLeft className="w-4 h-4" />
+                    </PressButton>
+                    <ProviderIcon provider={selectedPreset.id} size={20} />
+                    <h3 className="text-[14px] font-semibold text-[var(--waftmail-ink)] truncate">
+                      连接 {selectedPreset.name}
+                    </h3>
+                  </>
+                ) : (
+                  <>
+                    <ProviderIcon provider="demo" size={20} />
+                    <h3 className="text-[14px] font-semibold text-[var(--waftmail-ink)]">
+                      添加邮箱账号
+                    </h3>
+                  </>
+                )}
+              </div>
+              <PressButton size="icon" tooltip="关闭添加邮箱" onClick={() => setAddAccountOpen(false)}>
+                <X className="w-4 h-4" />
+              </PressButton>
+            </div>
+
+            {/* Body with Directional Push/Pop Transition */}
+            <div className="flex-1 overflow-y-auto overflow-x-hidden waftmail-scroll p-5">
+              <AnimatePresence mode="wait" custom={stepDir} initial={false}>
+                {!selectedPreset ? (
+                  <motion.div
+                    key="step-gallery"
+                    custom={stepDir}
+                    variants={stepVariants}
+                    initial="enter"
+                    animate="center"
+                    exit="exit"
+                    className="space-y-5"
+                  >
+                    <p className="text-[12px] text-[var(--waftmail-ink-3)]">
+                      选择邮箱服务商，密码与令牌仅加密存于本地 macOS 钥匙串
+                    </p>
+
+                    {/* Side-by-Side Raised OAuth Quick Login Cards */}
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-medium text-[var(--waftmail-ink-3)]">
+                        快速授权登录
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        {oauthPresets.map((p) => {
+                          const meta = SHORT_LABELS[p.id];
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => choosePreset(p)}
+                              className="group flex items-center justify-between gap-2.5 rounded-xl bg-[var(--waftmail-card-raised)] hover:bg-[var(--waftmail-card-raised-hover)] shadow-[var(--waftmail-card-raised-shadow)] px-3.5 py-3 text-left transition-colors duration-120 press-scale cursor-default"
+                            >
+                              <span className="flex items-center gap-3 min-w-0">
+                                <span className="w-9 h-9 rounded-lg bg-[var(--waftmail-wash)] flex items-center justify-center shrink-0">
+                                  <ProviderIcon provider={p.id} size={22} />
+                                </span>
+                                <span className="min-w-0">
+                                  <span className="block text-[13.5px] font-semibold text-[var(--waftmail-ink)] leading-tight truncate">
+                                    {meta?.title ?? p.name}
+                                  </span>
+                                  <span className="block text-[11px] text-[var(--waftmail-ink-3)] mt-0.5 truncate">
+                                    {meta?.sub ?? "OAuth 2.0"}
+                                  </span>
+                                </span>
+                              </span>
+                              <ChevronRight className="w-4 h-4 text-[var(--waftmail-ink-3)] opacity-60 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all shrink-0" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Symmetrical 2x5 Icon Tile Grid */}
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-medium text-[var(--waftmail-ink-3)]">
+                        常用邮箱与企业邮
+                      </div>
+                      <div className="grid grid-cols-5 gap-2">
+                        {gridPresets.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => choosePreset(p)}
+                            className="flex flex-col items-center justify-center gap-2 rounded-xl bg-[var(--waftmail-card-raised)] hover:bg-[var(--waftmail-card-raised-hover)] shadow-[var(--waftmail-card-raised-shadow)] px-2 py-3 text-center transition-colors duration-120 press-scale cursor-default"
+                          >
+                            <ProviderIcon provider={p.id} size={24} />
+                            <span className="text-[11.5px] font-medium text-[var(--waftmail-ink)] leading-tight whitespace-nowrap">
+                              {SHORT_LABELS[p.id]?.title ?? p.name}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Crisp Raised Custom IMAP / SMTP Row */}
+                    {customPreset && (
+                      <button
+                        type="button"
+                        onClick={() => choosePreset(customPreset)}
+                        className="group w-full flex items-center justify-between rounded-xl bg-[var(--waftmail-card-raised)] hover:bg-[var(--waftmail-card-raised-hover)] shadow-[var(--waftmail-card-raised-shadow)] px-3.5 py-2.5 transition-colors duration-120 press-scale cursor-default"
+                      >
+                        <span className="flex items-center gap-3">
+                          <span className="w-8 h-8 rounded-lg bg-[var(--waftmail-wash)] flex items-center justify-center shrink-0">
+                            <ProviderIcon provider="customImap" size={17} />
+                          </span>
+                          <div className="text-left">
+                            <div className="text-[13px] font-medium text-[var(--waftmail-ink)]">
+                              {customPreset.name}
+                            </div>
+                            <div className="text-[11px] text-[var(--waftmail-ink-3)]">
+                              支持 Autoconfig 与企业域 MX 自动发现
+                            </div>
+                          </div>
+                        </span>
+                        <ChevronRight className="w-4 h-4 text-[var(--waftmail-ink-3)] opacity-60 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all shrink-0" />
+                      </button>
+                    )}
+                  </motion.div>
+                ) : (
+                  <motion.div
+                    key={`step-form-${selectedPreset.id}`}
+                    custom={stepDir}
+                    variants={stepVariants}
+                    initial="enter"
+                    animate="center"
+                    exit="exit"
+                    className="space-y-4 text-[13px]"
+                  >
+                    <div className="rounded-xl bg-[var(--waftmail-wash)] px-3.5 py-2.5 text-[12px] text-[var(--waftmail-ink-2)] flex items-start gap-2.5 leading-relaxed">
+                      <Shield className="w-4 h-4 text-[var(--waftmail-accent)] shrink-0 mt-0.5" />
+                      <div className="flex-1 space-y-1">
+                        <div>{selectedPreset.authHint}</div>
+                        {PROVIDER_HELP_URLS[selectedPreset.id] && (selectedPreset.id !== "gmail" || authTab === "password") && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api.openExternalUrl(
+                                PROVIDER_HELP_URLS[selectedPreset.id]!
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--waftmail-accent-text)] hover:underline cursor-default"
+                          >
+                            <span>{selectedPreset.id === "zoho" ? "查看 Zoho 官方服务器配置" : "查看官方授权码获取入口"}</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {selectedPreset.id === "gmail" && (
+                      <div className="grid grid-cols-2 gap-1 rounded-lg bg-[var(--waftmail-wash)] p-0.5">
+                        {(
+                          [
+                            { id: "oauth", label: "OAuth2 浏览器授权 (PKCE)" },
+                            { id: "password", label: "应用专用密码 (IMAP)" },
+                          ] as const
+                        ).map((t) => {
+                          const active = authTab === t.id;
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => setAuthTab(t.id)}
+                              className={cn(
+                                "relative z-10 h-7 rounded-md text-[12px] font-medium transition-colors cursor-default",
+                                active
+                                  ? "text-[var(--waftmail-ink)]"
+                                  : "text-[var(--waftmail-ink-2)]"
+                              )}
+                            >
+                              {active && (
+                                <motion.span
+                                  layoutId="add-acc-auth-pill"
+                                  transition={SPRING_SNAPPY}
+                                  className="absolute inset-0 -z-10 rounded-md bg-[var(--waftmail-surface)] shadow-[var(--waftmail-shadow-sm)]"
+                                />
+                              )}
+                              {t.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {authTab === "oauth" ? (
+                      <div className="space-y-3">
+                        {!selectedPreset.oauthConfigured && (
+                          <p className="text-[12px] leading-relaxed text-[var(--waftmail-ink-2)]">
+                            当前构建需要自备 OAuth 应用，填写公开 Client ID 后即可打开浏览器。
+                          </p>
+                        )}
+                        {showOAuthAdvanced && (
+                          <div>
+                            <label htmlFor="waft-oauth-client-id" className="block text-[12px] font-medium text-[var(--waftmail-ink-2)] mb-1">
+                              OAuth Client ID
+                            </label>
+                            <input
+                              id="waft-oauth-client-id"
+                              value={oauthClientId}
+                              onChange={(e) => setOauthClientId(e.target.value)}
+                              placeholder="填入公开 Client ID"
+                              className="w-full h-9 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-3 outline-none focus:border-[var(--waftmail-accent)]"
+                            />
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          {selectedPreset.oauthConfigured && (
+                            <PressButton
+                              variant="subtle"
+                              size="md"
+                              className="rounded-full"
+                              aria-expanded={showOAuthAdvanced}
+                              disabled={submitting}
+                              onClick={() => {
+                                if (showOAuthAdvanced) setOauthClientId("");
+                                setShowOAuthAdvanced(!showOAuthAdvanced);
+                              }}
+                            >
+                              使用自备 OAuth 应用
+                            </PressButton>
+                          )}
+                          <PressButton
+                            variant="primary"
+                            size="md"
+                            disabled={submitting || (!selectedPreset.oauthConfigured && !oauthClientId.trim())}
+                            onClick={() => void handleOAuth()}
+                            className="rounded-full px-5"
+                          >
+                            {submitting && (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            )}
+                            <span>
+                              {submitting
+                                ? "等待浏览器完成授权…"
+                                : "打开浏览器完成 OAuth2 登录"}
+                            </span>
+                          </PressButton>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {selectedPreset.id === "zoho" && (
+                          <div>
+                            <label htmlFor="waft-zoho-server" className="block text-[11.5px] text-[var(--waftmail-ink-2)] mb-1">
+                              Zoho 服务器配置
+                            </label>
+                            <select
+                              id="waft-zoho-server"
+                              className="w-full h-9 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-2"
+                              value={zohoServer}
+                              onChange={(event) => chooseZohoServer(event.target.value)}
+                            >
+                              <option value="standard">标准 .com 服务器</option>
+                              <option value="organization">付费组织 .com 服务器</option>
+                              <option value="custom">其他数据中心 · 手动填写</option>
+                            </select>
+                          </div>
+                        )}
+                        <div>
+                          <label className="block text-[11.5px] text-[var(--waftmail-ink-2)] mb-1">
+                            邮箱地址
+                          </label>
+                          <div className="flex gap-1.5">
+                            <input
+                              value={email}
+                              onChange={(e) => setEmail(e.target.value)}
+                              onBlur={() => {
+                                if (
+                                  selectedPreset.id === "customImap" &&
+                                  email.includes("@") &&
+                                  !imapHost
+                                ) {
+                                  void handleAutoconfig();
+                                }
+                              }}
+                              placeholder="name@example.com"
+                              className="flex-1 h-9 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-3 outline-none focus:border-[var(--waftmail-accent)]"
+                            />
+                            {selectedPreset.id === "customImap" && (
+                              <PressButton
+                                variant="subtle"
+                                size="md"
+                                onClick={() => void handleAutoconfig()}
+                              >
+                                <Sparkles className="w-3.5 h-3.5" />
+                                <span>探测</span>
+                              </PressButton>
+                            )}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11.5px] text-[var(--waftmail-ink-2)] mb-1">
+                            密码 / 授权码 / App 专用密码
+                          </label>
+                          <input
+                            type="password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === "Enter" &&
+                                !submitting && !testing &&
+                                email.trim() &&
+                                password.trim() &&
+                                imapHost.trim() && smtpHost.trim()
+                              ) {
+                                void handleAddPassword();
+                              }
+                            }}
+                            placeholder="•••• •••• •••• ••••"
+                            className="w-full h-9 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-3 outline-none focus:border-[var(--waftmail-accent)]"
+                          />
+                          <p className="mt-1.5 text-[11px] text-[var(--waftmail-ink-3)]">
+                            连接并同步后会自动从邮箱读取您的发件人显示名称，也可随时在设置中修改
+                          </p>
+                        </div>
+
+                        <div className="pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setShowAdvanced((v) => !v)}
+                            className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)] cursor-default"
+                          >
+                            <ChevronDown
+                              className={cn(
+                                "w-3.5 h-3.5 transition-transform",
+                                !showAdvanced && "-rotate-90"
+                              )}
+                            />
+                            <span>
+                              服务器高级设置（IMAP {imapHost || "未填"}:{imapPort} · SMTP {smtpHost || "未填"}:{smtpPort}）
+                            </span>
+                          </button>
+
+                          <AnimatePresence initial={false}>
+                            {showAdvanced && (
+                              <motion.div
+                                initial={{ opacity: 0, height: 0 }}
+                                animate={{ opacity: 1, height: "auto" }}
+                                exit={{ opacity: 0, height: 0 }}
+                                transition={{ duration: 0.16, ease: EASE_APPLE }}
+                                className="overflow-hidden"
+                              >
+                                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2.5">
+                                  <div>
+                                    <label className="block text-[10.5px] text-[var(--waftmail-ink-3)] mb-1">
+                                      IMAP 主机
+                                    </label>
+                                    <input
+                                      value={imapHost}
+                                      onChange={(e) => setImapHost(e.target.value)}
+                                      className="w-full h-8 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-2.5 text-[12px] outline-none"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10.5px] text-[var(--waftmail-ink-3)] mb-1">
+                                      IMAP 端口
+                                    </label>
+                                    <input
+                                      type="number"
+                                      value={imapPort}
+                                      onChange={(e) =>
+                                        setImapPort(Number(e.target.value))
+                                      }
+                                      className="w-full h-8 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-2.5 text-[12px] outline-none"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10.5px] text-[var(--waftmail-ink-3)] mb-1">
+                                      IMAP 加密
+                                    </label>
+                                    <select
+                                      value={imapTls ? "tls" : "starttls"}
+                                      onChange={(e) =>
+                                        setImapTls(e.target.value === "tls")
+                                      }
+                                      className="w-full h-8 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-2 text-[12px] outline-none"
+                                    >
+                                      <option value="tls">SSL / TLS</option>
+                                      <option value="starttls">STARTTLS</option>
+                                    </select>
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10.5px] text-[var(--waftmail-ink-3)] mb-1">
+                                      SMTP 主机
+                                    </label>
+                                    <input
+                                      value={smtpHost}
+                                      onChange={(e) => setSmtpHost(e.target.value)}
+                                      className="w-full h-8 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-2.5 text-[12px] outline-none"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10.5px] text-[var(--waftmail-ink-3)] mb-1">
+                                      SMTP 端口
+                                    </label>
+                                    <input
+                                      type="number"
+                                      value={smtpPort}
+                                      onChange={(e) =>
+                                        setSmtpPort(Number(e.target.value))
+                                      }
+                                      className="w-full h-8 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-2.5 text-[12px] outline-none"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10.5px] text-[var(--waftmail-ink-3)] mb-1">
+                                      SMTP 加密
+                                    </label>
+                                    <select
+                                      value={smtpTls}
+                                      onChange={(e) => setSmtpTls(e.target.value)}
+                                      className="w-full h-8 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-2 text-[12px] outline-none"
+                                    >
+                                      <option value="tls">SSL / TLS</option>
+                                      <option value="starttls">STARTTLS</option>
+                                    </select>
+                                  </div>
+                                </div>
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+                        </div>
+
+                        <AnimatePresence initial={false}>
+                          {testResult && (
+                            <motion.div
+                              key="test-res"
+                              initial={{ opacity: 0, height: 0 }}
+                              animate={{ opacity: 1, height: "auto" }}
+                              exit={{ opacity: 0, height: 0 }}
+                              transition={{ duration: 0.16, ease: EASE_APPLE }}
+                              className="overflow-hidden"
+                            >
+                              <div
+                                className={cn(
+                                  "rounded-xl px-3 py-2 text-[12px] flex items-center gap-2",
+                                  testResult.ok
+                                    ? "bg-[rgba(22,163,74,0.1)] text-[var(--waftmail-green)]"
+                                    : "bg-[rgba(229,72,77,0.1)] text-[var(--waftmail-red)]"
+                                )}
+                              >
+                                {testResult.ok ? (
+                                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                                ) : (
+                                  <AlertCircle className="w-4 h-4 shrink-0" />
+                                )}
+                                <span>{testResult.message}</span>
+                              </div>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+
+                        <div className="flex items-center justify-end gap-2 pt-2">
+                          <PressButton
+                            variant="subtle"
+                            size="md"
+                            disabled={testing || submitting || !email.trim() || !password.trim()}
+                            onClick={() => void handleTest()}
+                            className="rounded-full"
+                          >
+                            {testing && (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            )}
+                            <span>
+                              {testing ? "正在检测收发连接…" : "测试收发连接 (IMAP + SMTP)"}
+                            </span>
+                          </PressButton>
+                          <PressButton
+                            variant="primary"
+                            size="md"
+                            disabled={
+                              submitting || testing || !email.trim() || !password.trim() || !imapHost.trim() || !smtpHost.trim()
+                            }
+                            onClick={() => void handleAddPassword()}
+                            className="rounded-full px-5"
+                          >
+                            {submitting && (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            )}
+                            <span>
+                              {submitting ? "正在验证并保存…" : "添加邮箱"}
+                            </span>
+                          </PressButton>
+                        </div>
+                      </div>
+                    )}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+    </ModalDialog>
+  );
+}

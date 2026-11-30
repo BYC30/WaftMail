@@ -1,0 +1,338 @@
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+
+pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        r#"
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA auto_vacuum = INCREMENTAL;
+        -- The default page cache is 2 MB; a mailbox with bodies and FTS outgrows it at once.
+        PRAGMA cache_size = -32000;
+        PRAGMA mmap_size = 268435456;
+
+        CREATE TABLE IF NOT EXISTS accounts (
+            id TEXT PRIMARY KEY NOT NULL,
+            email TEXT NOT NULL,
+            display_name TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL,
+            auth_method TEXT NOT NULL,
+            color TEXT NOT NULL DEFAULT '#0090FF',
+            signature TEXT NOT NULL DEFAULT '',
+            server_config_json TEXT NOT NULL DEFAULT '{}',
+            needs_reauth INTEGER NOT NULL DEFAULT 0,
+            last_synced_at INTEGER,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS folders (
+            id TEXT PRIMARY KEY NOT NULL,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            remote_name TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'label',
+            color TEXT,
+            uid_validity INTEGER NOT NULL DEFAULT 0,
+            uid_next INTEGER NOT NULL DEFAULT 0,
+            highest_mod_seq INTEGER NOT NULL DEFAULT 0,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_folders_acc_remote
+            ON folders(account_id, remote_name);
+
+        CREATE TABLE IF NOT EXISTS threads (
+            id TEXT PRIMARY KEY NOT NULL,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            subject TEXT NOT NULL DEFAULT '',
+            snippet TEXT NOT NULL DEFAULT '',
+            participants_json TEXT NOT NULL DEFAULT '[]',
+            last_date INTEGER NOT NULL,
+            message_count INTEGER NOT NULL DEFAULT 1,
+            is_unread INTEGER NOT NULL DEFAULT 0,
+            is_starred INTEGER NOT NULL DEFAULT 0,
+            is_important INTEGER NOT NULL DEFAULT 0,
+            in_inbox INTEGER NOT NULL DEFAULT 1,
+            is_archived INTEGER NOT NULL DEFAULT 0,
+            is_trash INTEGER NOT NULL DEFAULT 0,
+            is_spam INTEGER NOT NULL DEFAULT 0,
+            is_sent INTEGER NOT NULL DEFAULT 0,
+            is_draft INTEGER NOT NULL DEFAULT 0,
+            snooze_until INTEGER,
+            has_attachments INTEGER NOT NULL DEFAULT 0,
+            tracker_count INTEGER NOT NULL DEFAULT 0,
+            otp_code TEXT,
+            labels_json TEXT NOT NULL DEFAULT '[]',
+            folder_id TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_threads_inbox
+            ON threads(account_id, in_inbox, is_trash, is_spam, last_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_threads_date
+            ON threads(last_date DESC);
+
+        CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY NOT NULL,
+            thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            folder_id TEXT NOT NULL DEFAULT '',
+            remote_uid INTEGER,
+            uid_validity INTEGER,
+            provider_msg_id TEXT,
+            rfc_message_id TEXT NOT NULL DEFAULT '',
+            in_reply_to TEXT NOT NULL DEFAULT '',
+            references_header TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            snippet TEXT NOT NULL DEFAULT '',
+            from_name TEXT NOT NULL DEFAULT '',
+            from_email TEXT NOT NULL DEFAULT '',
+            to_json TEXT NOT NULL DEFAULT '[]',
+            cc_json TEXT NOT NULL DEFAULT '[]',
+            bcc_json TEXT NOT NULL DEFAULT '[]',
+            date INTEGER NOT NULL,
+            is_unread INTEGER NOT NULL DEFAULT 0,
+            is_starred INTEGER NOT NULL DEFAULT 0,
+            is_draft INTEGER NOT NULL DEFAULT 0,
+            is_sent INTEGER NOT NULL DEFAULT 0,
+            is_trash INTEGER NOT NULL DEFAULT 0,
+            is_spam INTEGER NOT NULL DEFAULT 0,
+            in_inbox INTEGER NOT NULL DEFAULT 1,
+            list_unsubscribe TEXT,
+            list_unsubscribe_post TEXT,
+            otp_code TEXT,
+            tracker_count INTEGER NOT NULL DEFAULT 0,
+            tracker_vendors_json TEXT NOT NULL DEFAULT '[]',
+            local_state TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_thread
+            ON messages(thread_id, date ASC);
+        CREATE INDEX IF NOT EXISTS idx_messages_remote
+            ON messages(account_id, folder_id, remote_uid);
+        CREATE INDEX IF NOT EXISTS idx_messages_provider_id
+            ON messages(account_id, provider_msg_id);
+
+        CREATE TABLE IF NOT EXISTS message_labels (
+            message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            label TEXT NOT NULL,
+            PRIMARY KEY(message_id,label)
+        );
+        CREATE INDEX IF NOT EXISTS idx_message_labels_label ON message_labels(label,message_id);
+
+        CREATE TABLE IF NOT EXISTS draft_payloads (
+            message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            request TEXT NOT NULL, state TEXT NOT NULL, send_at INTEGER, error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS draft_delivery_due ON draft_payloads(send_at) WHERE state='queued';
+
+        CREATE TABLE IF NOT EXISTS message_spam_undo (
+            message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            op_id TEXT,
+            was_inbox INTEGER NOT NULL,
+            until INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS message_bodies (
+            message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            html TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL DEFAULT '',
+            search_text TEXT NOT NULL DEFAULT '',
+            content_bytes INTEGER NOT NULL DEFAULT 0,
+            accessed_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS attachments (
+            id TEXT PRIMARY KEY NOT NULL,
+            message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            size INTEGER NOT NULL DEFAULT 0,
+            is_inline INTEGER NOT NULL DEFAULT 0,
+            content_id TEXT,
+            local_path TEXT,
+            preview_data_url TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_attachments_message
+            ON attachments(message_id);
+
+        CREATE TABLE IF NOT EXISTS pending_body_refresh (
+            message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS message_references (
+            account_id TEXT NOT NULL,
+            reference_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            PRIMARY KEY (account_id, reference_id)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS contacts (
+            email TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            sent_count INTEGER NOT NULL DEFAULT 0,
+            received_count INTEGER NOT NULL DEFAULT 0,
+            last_used_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS pending_ops (
+            op_id TEXT PRIMARY KEY NOT NULL,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            queue TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            slot_key TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending',
+            attempt INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_ops_due
+            ON pending_ops(account_id, state, next_attempt_at, seq);
+
+        CREATE TABLE IF NOT EXISTS sync_state (
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            scope TEXT NOT NULL,
+            cursor TEXT NOT NULL,
+            last_synced_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id, scope)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS allowed_image_senders (
+            sender_email TEXT PRIMARY KEY NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS kv_settings (
+            key TEXT PRIMARY KEY NOT NULL,
+            value_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS security_analyses (
+            message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            risk_level TEXT NOT NULL,
+            score INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
+            analyzed_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS translations (
+            cache_key TEXT PRIMARY KEY NOT NULL,
+            message_id TEXT NOT NULL,
+            target_lang TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            source_lang TEXT,
+            translated_segments_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_translations_created
+            ON translations(created_at);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(
+            message_id UNINDEXED,
+            thread_id UNINDEXED,
+            account_id UNINDEXED,
+            subject,
+            sender,
+            recipients,
+            snippet,
+            body,
+            tokenize='unicode61 remove_diacritics 2',
+            prefix='2 3'
+        );
+
+        -- The remove_thread_refs trigger deletes by thread_id on every thread delete; without
+        -- this index each one scanned the whole table (removing an account took over a minute).
+        CREATE INDEX IF NOT EXISTS idx_message_references_thread
+            ON message_references(thread_id);
+        -- IMAP reconciliation addresses messages by folder + UID without the account id.
+        CREATE INDEX IF NOT EXISTS idx_messages_folder_uid
+            ON messages(folder_id, uid_validity, remote_uid);
+        -- Checked every minute to release due snoozes.
+        CREATE INDEX IF NOT EXISTS idx_threads_snoozed
+            ON threads(snooze_until) WHERE snooze_until IS NOT NULL;
+        "#,
+    )?;
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE search_keys (
+                 id INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE
+                 REFERENCES messages(id) ON DELETE CASCADE
+             );
+             INSERT OR IGNORE INTO search_keys(id,message_id)
+                 SELECT s.rowid,s.message_id FROM message_search s JOIN messages m ON m.id=s.message_id
+                 ORDER BY s.rowid DESC;
+             DELETE FROM message_search WHERE rowid NOT IN (SELECT id FROM search_keys);
+             DELETE FROM message_references WHERE thread_id IN (SELECT thread_id FROM messages WHERE remote_uid IS NOT NULL);
+             INSERT OR IGNORE INTO message_references(account_id, reference_id, thread_id)
+                 SELECT account_id, trim(rfc_message_id,'<>'), thread_id FROM messages
+                 WHERE remote_uid IS NULL AND rfc_message_id != '';
+             DELETE FROM security_analyses WHERE message_id IN (SELECT id FROM messages WHERE remote_uid IS NOT NULL);
+             CREATE TRIGGER remove_search_row AFTER DELETE ON search_keys BEGIN
+                 DELETE FROM message_search WHERE rowid=old.id;
+             END;
+             CREATE TRIGGER remove_thread_refs AFTER DELETE ON threads BEGIN
+                 DELETE FROM message_references WHERE thread_id=old.id;
+             END;
+             DELETE FROM threads WHERE NOT EXISTS (SELECT 1 FROM messages WHERE thread_id=threads.id);
+             UPDATE folders SET uid_next=0 WHERE uid_validity>0;
+             DELETE FROM sync_state WHERE scope='gmail_history' OR scope LIKE 'graph_delta:%';
+             UPDATE kv_settings SET value_json=json_set(value_json,'$.autoAnalyzePhishing',json('false'))
+               WHERE key='ai_config' AND json_valid(value_json);
+             PRAGMA user_version=1;"
+        )?;
+        tx.commit()?;
+    }
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 2 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE messages ADD COLUMN reply_to_json TEXT;
+             UPDATE folders SET uid_next=0 WHERE uid_validity>0;
+             DELETE FROM sync_state WHERE scope IN ('gmail_history','gmail_baseline') OR scope LIKE 'graph_delta:%';
+             PRAGMA user_version=2;"
+        )?;
+        tx.commit()?;
+    }
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 5 {
+        return Ok(());
+    }
+    // Keep these steps atomic so an interrupted upgrade retains its starting version.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+    if version >= 5 {
+        return Ok(());
+    }
+    if version < 3 {
+        tx.execute_batch(
+            "ALTER TABLE message_bodies ADD COLUMN body_version INTEGER NOT NULL DEFAULT 1;
+             CREATE INDEX IF NOT EXISTS idx_messages_spam ON messages(account_id, thread_id)
+               WHERE is_spam=1 AND is_trash=0;",
+        )?;
+    }
+    if version < 4 {
+        // Older MIME imports kept just the first display part. Keep cached mail available
+        // while sync retrieves the complete parts. Each successful write retires its entry.
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO pending_body_refresh SELECT id FROM messages
+               WHERE remote_uid IS NOT NULL OR instr(id, account_id || ':gmail:')=1;
+             UPDATE folders SET uid_next=0 WHERE uid_validity>0;
+             DELETE FROM sync_state WHERE scope LIKE 'graph_delta:%';",
+        )?;
+    }
+    if version >= 3 {
+        // The old v3 migration forced global blocking with no record of the user's choice.
+        tx.execute(
+            "UPDATE kv_settings
+             SET value_json=json_set(value_json, '$.blockRemoteImages', json('false'))
+             WHERE key='app_settings'
+               AND CASE WHEN json_valid(value_json)
+                   THEN json_type(value_json, '$.blockRemoteImages')='true' ELSE 0 END",
+            [],
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 5)?;
+    tx.commit()
+}

@@ -1,0 +1,435 @@
+use crate::credentials::{save_secret, AccountSecret};
+use crate::db::Database;
+use crate::models::{Account, AuthMethod, ProviderKind, ServerConfig};
+use crate::providers::presets::capabilities_for;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::Utc;
+use reqwest::{Client, StatusCode};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tauri::AppHandle;
+use tauri_plugin_opener::OpenerExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+struct OAuthTokenResp {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct OAuthErrorResp {
+    error: String,
+}
+
+#[derive(Deserialize)]
+struct GoogleUserInfo {
+    email: String,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphMe {
+    mail: Option<String>,
+    user_principal_name: Option<String>,
+    display_name: Option<String>,
+}
+
+pub(crate) fn configured_client_id(provider: &ProviderKind) -> Option<&'static str> {
+    let configured = match provider {
+        ProviderKind::Gmail => option_env!("WAFT_GMAIL_CLIENT_ID"),
+        ProviderKind::Outlook => option_env!("WAFT_OUTLOOK_CLIENT_ID"),
+        _ => None,
+    };
+    configured.map(str::trim).filter(|id| !id.is_empty())
+}
+
+pub async fn start_pkce_oauth_login(
+    app: &AppHandle,
+    db: &Database,
+    provider: ProviderKind,
+    client_id: String,
+    color: Option<String>,
+    reauthorize_id: Option<String>,
+) -> Result<Account, String> {
+    let existing = if let Some(id) = reauthorize_id {
+        let account = db.get_account(&id)?.ok_or("找不到要重新授权的邮箱")?;
+        if account.provider != provider || account.auth_method != AuthMethod::Oauth {
+            return Err("这个邮箱不使用该授权方式".into());
+        }
+        Some(account)
+    } else {
+        None
+    };
+    let client_id = [Some(client_id.as_str()), existing.as_ref()
+        .and_then(|account| account.server_config.oauth_client_id.as_deref()), configured_client_id(&provider)]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+        .ok_or("此构建尚未配置该服务的 OAuth 应用。可以在高级设置中填写你自己的 Client ID。")?
+        .to_owned();
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("无法启动本地 OAuth 回调端口: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    // Entra desktop registrations can match a dynamic port on localhost.
+    // Keep the original loopback URI for existing bring-your-own registrations.
+    let redirect_host = if provider == ProviderKind::Outlook
+        && configured_client_id(&provider) == Some(client_id.as_str())
+    {
+        "localhost"
+    } else {
+        "127.0.0.1"
+    };
+    let redirect_uri = format!("http://{redirect_host}:{port}/oauth/callback");
+
+    let verifier = format!("{}{}", Uuid::new_v4(), Uuid::new_v4()).replace('-', "");
+    let mut hasher = Sha256::new();
+    hasher.update(verifier.as_bytes());
+    let challenge = URL_SAFE_NO_PAD.encode(hasher.finalize());
+    let state = Uuid::new_v4().to_string();
+
+    let (mut auth_url, token_url) = match provider {
+        ProviderKind::Gmail => {
+            let scope = url::form_urlencoded::byte_serialize(
+                b"openid email profile https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send",
+            )
+            .collect::<String>();
+            let url = format!(
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=select_account%20consent&state={}",
+                urlencoding(&client_id),
+                urlencoding(&redirect_uri),
+                scope,
+                challenge,
+                state
+            );
+            (url, "https://oauth2.googleapis.com/token")
+        }
+        ProviderKind::Outlook => {
+            let scope = url::form_urlencoded::byte_serialize(
+                b"openid profile offline_access User.Read Mail.ReadWrite Mail.Send",
+            )
+            .collect::<String>();
+            let url = format!(
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&prompt=select_account&state={}",
+                urlencoding(&client_id),
+                urlencoding(&redirect_uri),
+                scope,
+                challenge,
+                state
+            );
+            (url, "https://login.microsoftonline.com/common/oauth2/v2.0/token")
+        }
+        _ => return Err("当前仅 Gmail 与 Outlook 支持 OAuth2 PKCE 授权".into()),
+    };
+    if let Some(account) = &existing {
+        auth_url.push_str("&login_hint=");
+        auth_url.push_str(&urlencoding(&account.email));
+    }
+
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|e| format!("无法拉起系统浏览器进行授权: {e}"))?;
+
+    // Wait up to 120s for browser callback
+    let (mut socket, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        listener.accept(),
+    )
+    .await
+    .map_err(|_| "OAuth 授权超时（120 秒）".to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let mut buf = [0u8; 4096];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(10), socket.read(&mut buf))
+        .await
+        .map_err(|_| "读取 OAuth 回调超时")?
+        .map_err(|_| "无法读取 OAuth 回调")?;
+    let req_text = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req_text.lines().next().unwrap_or("");
+    let mut request = first_line.split_whitespace();
+    if request.next() != Some("GET") {
+        return Err("无效的 OAuth 回调请求".into());
+    }
+    let path_part = request.next().unwrap_or("");
+
+    let parsed_url = url::Url::parse(&format!("http://127.0.0.1{path_part}"))
+        .map_err(|_| "无效的 OAuth 回调请求".to_string())?;
+    if parsed_url.path() != "/oauth/callback" {
+        return Err("无效的 OAuth 回调路径".into());
+    }
+
+    let mut code: Option<String> = None;
+    let mut returned_state: Option<String> = None;
+    let mut error_msg: Option<String> = None;
+
+    for (k, v) in parsed_url.query_pairs() {
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => returned_state = Some(v.into_owned()),
+            "error" => error_msg = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    let html_resp = if code.is_some() && returned_state.as_deref() == Some(&state) {
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body style='font-family:-apple-system,sans-serif;text-align:center;padding:60px'><h2>已收到授权回调</h2><p>请返回 Waft 查看邮箱连接结果。</p></body></html>"
+    } else {
+        "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body style='font-family:-apple-system,sans-serif;text-align:center;padding:60px'><h2>授权未完成</h2><p>请返回 Waft 重试。</p></body></html>"
+    };
+    let _ = socket.write_all(html_resp.as_bytes()).await;
+    drop(socket);
+
+    if returned_state.as_deref() != Some(&state) {
+        return Err("OAuth state 校验失败".into());
+    }
+    if error_msg.is_some() {
+        return Err("授权未完成。请检查同意授权或组织的访问权限。".into());
+    }
+    let auth_code = code.ok_or_else(|| "未收到授权码".to_string())?;
+
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let token_resp = client
+        .post(token_url)
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("code", auth_code.as_str()),
+            ("code_verifier", verifier.as_str()),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("grant_type", "authorization_code"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("换取 OAuth Token 失败: {e}"))?;
+
+    if !token_resp.status().is_success() {
+        return Err(format!("Token 端点返回错误: {}", token_resp.status()));
+    }
+    let tok: OAuthTokenResp = token_resp.json().await.map_err(|e| e.to_string())?;
+    let refresh_token = tok.refresh_token.filter(|token| !token.is_empty())
+        .ok_or("邮箱服务未授予离线访问权限。请重新授权并允许 Waft 持续同步邮件。")?;
+    let now = Utc::now().timestamp_millis();
+    let expires_at = tok.expires_in.map(|sec| now + sec * 1000);
+
+    let (email, display_name) = match provider {
+        ProviderKind::Gmail => {
+            client.get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+                .bearer_auth(&tok.access_token)
+                .send().await
+                .and_then(|response| response.error_for_status())
+                .map_err(|e| format!("无法访问这个 Gmail 邮箱: {e}"))?;
+            let info: GoogleUserInfo = client
+                .get("https://www.googleapis.com/oauth2/v2/userinfo")
+                .bearer_auth(&tok.access_token)
+                .send()
+                .await
+                .and_then(|response| response.error_for_status())
+                .map_err(|e| e.to_string())?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            let name = info.name.unwrap_or_else(|| info.email.clone());
+            (info.email, name)
+        }
+        ProviderKind::Outlook => {
+            let me: GraphMe = client
+                .get("https://graph.microsoft.com/v1.0/me")
+                .bearer_auth(&tok.access_token)
+                .send()
+                .await
+                .and_then(|response| response.error_for_status())
+                .map_err(|e| e.to_string())?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            let em = me
+                .mail
+                .or(me.user_principal_name)
+                .filter(|email| !email.trim().is_empty())
+                .ok_or("Microsoft 账号未返回可用的邮箱地址")?;
+            client.get("https://graph.microsoft.com/v1.0/me/mailFolders/inbox")
+                .query(&[("$select", "id")])
+                .bearer_auth(&tok.access_token)
+                .send().await
+                .and_then(|response| response.error_for_status())
+                .map_err(|e| format!("无法访问这个 Outlook 邮箱的收件箱: {e}"))?;
+            let name = me.display_name.unwrap_or_else(|| em.clone());
+            (em, name)
+        }
+        _ => unreachable!(),
+    };
+
+    let secret = AccountSecret {
+        password: None,
+        access_token: Some(tok.access_token),
+        refresh_token: Some(refresh_token),
+        expires_at,
+        client_id: Some(client_id.clone()),
+    };
+    if let Some(account) = existing {
+        if !account.email.eq_ignore_ascii_case(&email) {
+            return Err(format!("请在浏览器中选择原邮箱 {} 重新授权", account.email));
+        }
+        let _auth = crate::mail::sync::auth_lock(&account.id).await;
+        let mut current = db.get_account(&account.id)?.ok_or("原邮箱已被移除")?;
+        save_secret(&current.id, &secret)?;
+        db.set_account_reauth(&current.id, false)?;
+        current.needs_reauth = false;
+        return Ok(current);
+    }
+    let account_id = format!("acc-{}", Uuid::new_v4());
+    save_secret(&account_id, &secret)?;
+
+    let account = Account {
+        id: account_id.clone(),
+        email,
+        display_name,
+        provider: provider.clone(),
+        auth_method: AuthMethod::Oauth,
+        color: color.unwrap_or_else(|| "#0090FF".into()),
+        signature: String::new(),
+        server_config: ServerConfig {
+            oauth_client_id: Some(client_id),
+            ..Default::default()
+        },
+        capabilities: capabilities_for(&provider),
+        needs_reauth: false,
+        last_synced_at: None,
+        unread_count: 0,
+        created_at: now,
+    };
+
+    db.insert_account(&account)?;
+    db.ensure_default_folders(&account_id)?;
+    Ok(account)
+}
+
+pub async fn ensure_fresh_access_token(
+    db: &Database,
+    account_id: &str,
+    provider: &ProviderKind,
+    secret: &mut AccountSecret,
+) -> Result<String, String> {
+    let now = Utc::now().timestamp_millis();
+    let usable = |secret: &AccountSecret| {
+        secret
+            .access_token
+            .as_ref()
+            .filter(|tok| {
+                !tok.is_empty() && secret.expires_at.map(|exp| exp - now > 180_000).unwrap_or(true)
+            })
+            .cloned()
+    };
+    if let Some(tok) = usable(secret) {
+        return Ok(tok);
+    }
+
+    // Sync and sending no longer exclude each other, so both can arrive here together.
+    // Refresh once: whoever comes second picks up the token the first one just stored.
+    let _refreshing = crate::mail::sync::auth_lock(account_id).await;
+    if let Ok(latest) = crate::credentials::load_secret(account_id) {
+        if let Some(tok) = usable(&latest) {
+            *secret = latest;
+            return Ok(tok);
+        }
+        *secret = latest;
+    }
+
+    let refresh_token = secret
+        .refresh_token
+        .clone()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            let _ = db.set_account_reauth(account_id, true);
+            "OAuth 授权已过期且缺少 Refresh Token，请重新登录账号".to_string()
+        })?;
+    let client_id = secret
+        .client_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            let _ = db.set_account_reauth(account_id, true);
+            "缺少 OAuth Client ID，无法刷新令牌".to_string()
+        })?;
+
+    let token_url = match provider {
+        ProviderKind::Gmail => "https://oauth2.googleapis.com/token",
+        ProviderKind::Outlook => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        _ => return Err("当前账号不支持 OAuth 令牌刷新".into()),
+    };
+
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(token_url)
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("refresh_token", refresh_token.as_str()),
+            ("grant_type", "refresh_token"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("刷新 OAuth 令牌请求失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let oauth_error = if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
+            resp.json::<OAuthErrorResp>().await.ok()
+        } else {
+            None
+        };
+        if refresh_requires_reauthorization(status, oauth_error.as_ref().map(|e| e.error.as_str())) {
+            db.set_account_reauth(account_id, true)?;
+            return Err(format!("OAuth 授权已失效 (HTTP {status})，请在设置中重新授权"));
+        }
+        return Err(format!("OAuth 令牌暂时无法刷新 (HTTP {status})，后台会重试"));
+    }
+
+    let tok: OAuthTokenResp = resp.json().await.map_err(|e| e.to_string())?;
+    secret.access_token = Some(tok.access_token.clone());
+    if let Some(rt) = tok.refresh_token {
+        secret.refresh_token = Some(rt);
+    }
+    secret.expires_at = tok.expires_in.map(|sec| now + sec * 1000);
+    save_secret(account_id, secret)?;
+    let _ = db.set_account_reauth(account_id, false);
+    Ok(tok.access_token)
+}
+
+fn urlencoding(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn refresh_requires_reauthorization(status: StatusCode, error: Option<&str>) -> bool {
+    status.is_client_error()
+        && status != StatusCode::TOO_MANY_REQUESTS
+        && status != StatusCode::REQUEST_TIMEOUT
+        && matches!(error, Some("invalid_grant" | "invalid_client" | "interaction_required" | "login_required"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn refresh_errors_only_request_reauthorization_for_terminal_credentials() {
+        assert!(refresh_requires_reauthorization(StatusCode::BAD_REQUEST, Some("invalid_grant")));
+        assert!(refresh_requires_reauthorization(StatusCode::UNAUTHORIZED, Some("invalid_client")));
+        assert!(!refresh_requires_reauthorization(StatusCode::TOO_MANY_REQUESTS, Some("invalid_grant")));
+        assert!(!refresh_requires_reauthorization(StatusCode::SERVICE_UNAVAILABLE, None));
+        assert!(!refresh_requires_reauthorization(StatusCode::BAD_REQUEST, Some("temporarily_unavailable")));
+        assert!(!refresh_requires_reauthorization(StatusCode::BAD_GATEWAY, Some("interaction_required")));
+    }
+}

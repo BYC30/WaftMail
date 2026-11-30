@@ -1,0 +1,721 @@
+use crate::db::{Database, UpsertMessageInput};
+use crate::models::{AttachmentInfo, ComposeRequest, Participant, SendOutcome, SendResponse};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use chrono::DateTime;
+use reqwest::Client;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphDeltaResponse {
+    value: Vec<GraphMessage>,
+    #[serde(rename = "@odata.nextLink")]
+    next_link: Option<String>,
+    #[serde(rename = "@odata.deltaLink")]
+    delta_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphMessage {
+    id: String,
+    #[serde(rename = "@removed")]
+    removed: Option<serde_json::Value>,
+    has_attachments: Option<bool>,
+    conversation_id: Option<String>,
+    subject: Option<String>,
+    body_preview: Option<String>,
+    received_date_time: Option<String>,
+    is_read: Option<bool>,
+    is_draft: Option<bool>,
+    from: Option<GraphRecipient>,
+    reply_to: Option<Vec<GraphRecipient>>,
+    to_recipients: Option<Vec<GraphRecipient>>,
+    cc_recipients: Option<Vec<GraphRecipient>>,
+    body: Option<GraphBody>,
+    internet_message_id: Option<String>,
+    internet_message_headers: Option<Vec<InternetHeader>>,
+    flag: Option<GraphFlag>,
+}
+
+#[derive(Deserialize)]
+struct InternetHeader { name: String, value: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphRecipient {
+    email_address: GraphEmailAddress,
+}
+
+#[derive(Deserialize)]
+struct GraphEmailAddress {
+    name: Option<String>,
+    address: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphBody {
+    content_type: Option<String>,
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphFlag {
+    flag_status: Option<String>,
+}
+
+pub async fn sync_graph_account(
+    db: &Database,
+    account_id: &str,
+    access_token: &str,
+) -> Result<usize, String> {
+    sync_graph_folders_at(db, account_id, access_token, GRAPH_BASE).await
+}
+
+pub(crate) async fn sync_graph_folders_at(
+    db: &Database,
+    account_id: &str,
+    access_token: &str,
+    base: &str,
+) -> Result<usize, String> {
+    let client = Client::new();
+    let mut roles = std::collections::HashMap::new();
+    for (remote, role) in [
+        ("inbox", "inbox"),
+        ("sentitems", "sent"),
+        ("drafts", "drafts"),
+        ("archive", "archive"),
+        ("deleteditems", "trash"),
+        ("junkemail", "spam"),
+    ] {
+        let resp = client
+            .get(format!("{base}/me/mailFolders/{remote}?$select=id"))
+            .bearer_auth(access_token)
+            .timeout(std::time::Duration::from_secs(90))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status() == 404 {
+            continue;
+        }
+        let data: serde_json::Value = resp
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        roles.insert(
+            data["id"].as_str().ok_or("邮箱目录缺少编号")?.to_owned(),
+            role,
+        );
+    }
+    let mut pages = vec![format!(
+        "{base}/me/mailFolders?$select=id,displayName,childFolderCount&$top=100"
+    )];
+    let mut visited = std::collections::HashSet::new();
+    let mut visible_labels = Vec::new();
+    let mut total = 0;
+    let mut first_sync_error = None;
+    let mut order = 10;
+    while let Some(url) = pages.pop() {
+        if !visited.insert(url.clone()) {
+            return Err("Outlook 文件夹分页发生循环".into());
+        }
+        let data: serde_json::Value = client
+            .get(&url)
+            .bearer_auth(access_token)
+            .timeout(std::time::Duration::from_secs(90))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(link) = data["@odata.nextLink"].as_str() {
+            pages.push(graph_link(base, link)?);
+        }
+        for folder in data["value"].as_array().ok_or("Outlook 文件夹列表缺失")? {
+            let id = folder["id"].as_str().ok_or("文件夹缺少编号")?;
+            let role = roles.get(id).copied().unwrap_or("label");
+            let local = if role == "label" {
+                db.upsert_folder(
+                    account_id,
+                    folder["displayName"].as_str().unwrap_or(id),
+                    id,
+                    role,
+                    None,
+                    order,
+                )?
+            } else {
+                format!("{account_id}:{role}")
+            };
+            if role == "label" {
+                visible_labels.push(local.clone());
+            }
+            order += 1;
+            match sync_graph_folder(db, account_id, access_token, id, &local, role, base).await {
+                Ok(count) => total += count,
+                Err(error) if first_sync_error.is_none() => first_sync_error = Some(error),
+                Err(_) => {}
+            }
+            if folder["childFolderCount"].as_u64().unwrap_or(0) > 0 {
+                pages.push(format!("{base}/me/mailFolders/{id}/childFolders?$select=id,displayName,childFolderCount&$top=100"));
+            }
+        }
+    }
+    db.reconcile_provider_folders(
+        account_id,
+        &visible_labels,
+        crate::models::ProviderKind::Outlook,
+    )?;
+    if let Some(error) = first_sync_error {
+        return Err(error);
+    }
+    db.mark_account_synced(account_id)?;
+    Ok(total)
+}
+
+const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+const MESSAGE_FIELDS:&str="id,conversationId,subject,bodyPreview,receivedDateTime,isRead,isDraft,from,replyTo,toRecipients,ccRecipients,body,internetMessageId,internetMessageHeaders,flag,hasAttachments";
+
+fn graph_link(base: &str, link: &str) -> Result<String, String> {
+    let root = url::Url::parse(base).map_err(|e| e.to_string())?;
+    let next = url::Url::parse(link).map_err(|e| e.to_string())?;
+    if root.origin() != next.origin()
+        || !next
+            .path()
+            .starts_with(&format!("{}/", root.path().trim_end_matches('/')))
+    {
+        return Err("Outlook 分页地址无效".into());
+    }
+    Ok(next.into())
+}
+
+pub(crate) async fn sync_graph_folder(
+    db: &Database,
+    account_id: &str,
+    access_token: &str,
+    graph_folder: &str,
+    local_folder_id: &str,
+    role: &str,
+    base: &str,
+) -> Result<usize, String> {
+    let client = Client::new();
+    let cursor_key = format!("graph_delta:{graph_folder}");
+    let cursor = db.get_sync_cursor(account_id, &cursor_key)?;
+
+    let first = format!(
+        "{base}/me/mailFolders/{graph_folder}/messages/delta?$top=35&$select={MESSAGE_FIELDS}"
+    );
+    let mut full = cursor.as_deref().unwrap_or("").is_empty();
+    let mut url = if full {
+        first.clone()
+    } else {
+        graph_link(base, cursor.as_deref().unwrap_or(""))?
+    };
+    let mut stale = if full {
+        db.remote_ids(account_id, Some(&local_folder_id), "graph")?
+    } else {
+        Default::default()
+    };
+    let mut count = 0;
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        if !visited.insert(url.clone()) {
+            return Err("Outlook 返回了重复的分页游标".into());
+        }
+        let get = |url: &str| {
+            client.get(url).bearer_auth(access_token).header(
+                "Prefer",
+                r#"IdType="ImmutableId", outlook.body-content-type="html""#,
+            )
+        };
+        let resp = get(&url)
+            .timeout(std::time::Duration::from_secs(90))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !full {
+            if let Err(error) = resp.error_for_status_ref() {
+                let status = resp.status();
+                let expired = status == 410
+                    || (status.is_client_error()
+                        && !matches!(status.as_u16(), 401 | 403 | 429)
+                        && resp.json::<serde_json::Value>().await.ok().is_some_and(|body| {
+                            body["error"]["code"].as_str().is_some_and(|code| {
+                                code.eq_ignore_ascii_case("SyncStateNotFound")
+                                    || code.eq_ignore_ascii_case("InvalidDeltaToken")
+                            })
+                        }));
+                if !expired {
+                    return Err(error.to_string());
+                }
+                full = true;
+                visited.clear();
+                url = first.clone();
+                stale = db.remote_ids(account_id, Some(&local_folder_id), "graph")?;
+                continue;
+            }
+        }
+        let delta: GraphDeltaResponse = resp
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        for mut m in delta.value {
+            stale.remove(&m.id);
+            if m.removed.is_some() {
+                db.remove_remote_message(account_id, &m.id, Some(&local_folder_id))?;
+                continue;
+            }
+            let url = format!("{base}/me/messages/{}", m.id);
+            if m.subject.is_none() || m.body.is_none() {
+                let resp = get(&url)
+                    .query(&[("$select", MESSAGE_FIELDS)])
+                    .timeout(std::time::Duration::from_secs(90))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if resp.status() == 404 {
+                    db.remove_remote_message(account_id, &m.id, Some(&local_folder_id))?;
+                    continue;
+                }
+                m = resp
+                    .error_for_status()
+                    .map_err(|e| e.to_string())?
+                    .json()
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut attachments = Vec::new();
+            if m.has_attachments == Some(true)
+                || m.body
+                    .as_ref()
+                    .and_then(|b| b.content.as_deref())
+                    .is_some_and(|b| b.contains("cid:"))
+            {
+                let mut next = Some(format!(
+                    "{url}/attachments?$select=id,name,contentType,size,isInline"
+                ));
+                let mut attachment_pages = std::collections::HashSet::new();
+                while let Some(url) = next {
+                    if !attachment_pages.insert(url.clone()) {
+                        return Err("Outlook 附件分页发生循环".into());
+                    }
+                    let page: serde_json::Value = get(&url)
+                        .timeout(std::time::Duration::from_secs(90))
+                        .send()
+                        .await
+                        .and_then(|r| r.error_for_status())
+                        .map_err(|e| e.to_string())?
+                        .json()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    for a in page["value"].as_array().ok_or("Outlook 附件列表缺失")? {
+                        attachments.push(AttachmentInfo {
+                            id: format!(
+                                "{account_id}:graph:{}:att:{}",
+                                m.id,
+                                a["id"].as_str().ok_or("Outlook 附件缺少编号")?
+                            ),
+                            message_id: format!("{account_id}:graph:{}", m.id),
+                            filename: a["name"].as_str().unwrap_or("attachment").into(),
+                            mime_type: a["contentType"]
+                                .as_str()
+                                .unwrap_or("application/octet-stream")
+                                .into(),
+                            size: a["size"].as_i64().unwrap_or(0),
+                            is_inline: a["isInline"].as_bool().unwrap_or(false),
+                            content_id: a["contentId"].as_str().map(String::from),
+                            local_path: None,
+                            preview_data_url: None,
+                        });
+                    }
+                    next = page["@odata.nextLink"]
+                        .as_str()
+                        .map(|l| graph_link(base, l))
+                        .transpose()?;
+                }
+            }
+            let from = m
+                .from
+                .map(|r| Participant {
+                    name: r.email_address.name.unwrap_or_default(),
+                    email: r.email_address.address.unwrap_or_default(),
+                })
+                .unwrap_or(Participant {
+                    name: "Unknown".into(),
+                    email: String::new(),
+                });
+            let participants = |list: Option<Vec<GraphRecipient>>| {
+                list.unwrap_or_default().into_iter().map(|r| Participant {
+                    name: r.email_address.name.unwrap_or_default(),
+                    email: r.email_address.address.unwrap_or_default(),
+                }).collect()
+            };
+            let reply_to = participants(m.reply_to);
+            let to = participants(m.to_recipients);
+            let cc = participants(m.cc_recipients);
+
+            let (html_body, text_body) = match m.body {
+                Some(b) if b.content_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("html")) => (
+                    b.content.unwrap_or_default(),
+                    m.body_preview.clone().unwrap_or_default(),
+                ),
+                Some(b) => {
+                    let txt = b.content.unwrap_or_default();
+                    (
+                        format!(
+                            "<pre>{}</pre>",
+                            txt.replace('&', "&amp;")
+                                .replace('<', "&lt;")
+                                .replace('>', "&gt;")
+                        ),
+                        txt,
+                    )
+                }
+                None => (String::new(), String::new()),
+            };
+
+            let date = m
+                .received_date_time
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.timestamp_millis())
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+
+            let is_starred = m
+                .flag
+                .and_then(|f| f.flag_status)
+                .map(|s| s == "flagged")
+                .unwrap_or(false);
+
+            let header = |name: &str| m.internet_message_headers.as_deref().unwrap_or_default()
+                .iter().find(|h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value.clone());
+            db.upsert_message(UpsertMessageInput {
+                id: format!("{account_id}:graph:{}", m.id),
+                account_id: account_id.to_string(),
+                folder_id: local_folder_id.to_string(),
+                remote_uid: None,
+                uid_validity: None,
+                provider_msg_id: Some(m.id),
+                provider_thread_id: m.conversation_id,
+                rfc_message_id: m.internet_message_id.unwrap_or_default(),
+                reply_to,
+                in_reply_to: String::new(),
+                references_header: String::new(),
+                subject: m.subject.unwrap_or_else(|| "(无主题)".into()),
+                snippet: m.body_preview.unwrap_or_default(),
+                from,
+                to,
+                cc,
+                bcc: vec![],
+                date,
+                is_unread: !m.is_read.unwrap_or(false),
+                is_starred,
+                is_draft: m.is_draft.unwrap_or(false),
+                is_sent: role == "sent",
+                is_trash: role == "trash",
+                is_spam: role == "spam",
+                in_inbox: role == "inbox",
+                html_body,
+                text_body,
+                list_unsubscribe: header("List-Unsubscribe"),
+                list_unsubscribe_post: header("List-Unsubscribe-Post"),
+                labels: vec![],
+                attachments,
+                local_state: None,
+            })?;
+            count += 1;
+        }
+
+        if let Some(next) = delta.next_link {
+            url = graph_link(base, &next)?;
+            continue;
+        }
+        let link = graph_link(base, &delta.delta_link.ok_or("Outlook 未返回同步游标")?)?;
+        for id in stale {
+            db.remove_remote_message(account_id, &id, Some(&local_folder_id))?;
+        }
+        db.set_sync_cursor(account_id, &cursor_key, &link)?;
+        return Ok(count);
+    }
+}
+
+pub async fn apply_graph_action(
+    access_token: &str,
+    action: &str,
+    msg_ids: &[String],
+    target: Option<&str>,
+) -> Result<(), String> {
+    let client = Client::new();
+    for id in msg_ids {
+        let url = format!("https://graph.microsoft.com/v1.0/me/messages/{id}");
+        match action {
+            "read" | "unread" => {
+                client
+                    .patch(&url)
+                    .bearer_auth(access_token)
+                    .json(&serde_json::json!({ "isRead": action == "read" }))
+                    .timeout(std::time::Duration::from_secs(90))
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|e| e.to_string())?;
+            }
+            "star" | "unstar" => {
+                let status = if action == "star" {
+                    "flagged"
+                } else {
+                    "notFlagged"
+                };
+                client
+                    .patch(&url)
+                    .bearer_auth(access_token)
+                    .json(&serde_json::json!({ "flag": { "flagStatus": status } }))
+                    .timeout(std::time::Duration::from_secs(90))
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|e| e.to_string())?;
+            }
+            "archive" | "trash" | "spam" | "notSpam" | "unarchive" | "move" => {
+                let dest = match action {
+                    "move" => target.ok_or("缺少目标文件夹")?,
+                    "archive" => "archive",
+                    "trash" => "deleteditems",
+                    "spam" => "junkemail",
+                    _ => "inbox",
+                };
+                let move_url = format!("{url}/move");
+                client
+                    .post(&move_url)
+                    .bearer_auth(access_token)
+                    .json(&serde_json::json!({ "destinationId": dest }))
+                    .timeout(std::time::Duration::from_secs(90))
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|e| e.to_string())?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn graph_send_payload(req: &ComposeRequest) -> serde_json::Value {
+    let recipients = |addresses: &[String]| {
+        addresses
+            .iter()
+            .map(|addr| serde_json::json!({ "emailAddress": { "address": addr.trim() } }))
+            .collect::<Vec<_>>()
+    };
+    let attachments: Vec<_> = req
+        .attachments
+        .iter()
+        .map(|att| {
+            serde_json::json!({
+                "@odata.type": "#microsoft.graph.fileAttachment",
+                "name": att.filename,
+                "contentType": att.mime_type,
+                "contentBytes": att.data_base64,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "message": {
+            "subject": req.subject,
+            "body": {
+                "contentType": "HTML",
+                "content": req.html_body,
+            },
+            "toRecipients": recipients(&req.to),
+            "ccRecipients": recipients(&req.cc),
+            "bccRecipients": recipients(&req.bcc),
+            "attachments": attachments,
+        },
+        "saveToSentItems": true
+    })
+}
+
+pub(crate) fn validate_send_attachments(req: &ComposeRequest) -> Result<(), String> {
+    for attachment in &req.attachments {
+        if super::files::attachment_size(attachment)? >= 3_000_000 {
+            return Err(format!("Outlook 的当前发送方式要求每个附件小于 3 MB，请调整附件「{}」。", attachment.filename));
+        }
+    }
+    Ok(())
+}
+
+pub async fn send_graph_message(access_token: &str, req: &ComposeRequest) -> SendResponse {
+    send_graph_at(
+        "https://graph.microsoft.com/v1.0/me/sendMail",
+        access_token,
+        req,
+    )
+    .await
+}
+
+pub async fn send_graph_reply(
+    token: &str, original: &str, from_name: &str, from_email: &str, req: &ComposeRequest,
+) -> SendResponse {
+    send_graph_reply_at(GRAPH_BASE, token, original, from_name, from_email, req).await
+}
+
+pub(crate) async fn send_graph_reply_at(
+    base: &str, token: &str, original: &str, from_name: &str, from_email: &str, req: &ComposeRequest,
+) -> SendResponse {
+    let client = Client::new();
+    let draft = prepare_graph_reply(&client, base, token, original, from_name, from_email, req).await;
+    let mut draft = match draft {
+        Ok(draft) => draft,
+        Err(detail) => return SendResponse { outcome: SendOutcome::Failed, message_id: None, detail },
+    };
+    draft.path_segments_mut().expect("Graph message URL is hierarchical").push("send");
+    classify_graph_send(client.post(draft).bearer_auth(token)
+        .header("Content-Length", "0").timeout(std::time::Duration::from_secs(90)).send().await)
+}
+
+async fn prepare_graph_reply(
+    client: &Client, base: &str, token: &str, original: &str, from_name: &str,
+    from_email: &str, req: &ComposeRequest,
+) -> Result<url::Url, String> {
+    #[derive(Deserialize)]
+    struct DraftId {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DraftRecipients {
+        is_draft: bool,
+        to_recipients: Vec<GraphRecipient>,
+        cc_recipients: Vec<GraphRecipient>,
+        bcc_recipients: Vec<GraphRecipient>,
+    }
+    let message_url = |id: &str| -> Result<url::Url, String> {
+        let mut url = url::Url::parse(base).map_err(|e| e.to_string())?;
+        url.path_segments_mut().map_err(|_| "Outlook 服务地址无效")?
+            .pop_if_empty().extend(["me", "messages", id]);
+        Ok(url)
+    };
+    let mut create = message_url(original)?;
+    create.path_segments_mut().map_err(|_| "Outlook 服务地址无效")?.push("createReply");
+    let wire = crate::mail::smtp::build_mime(from_name, from_email, req, true)?;
+    let draft = client.post(create).bearer_auth(token)
+        .header("Prefer", r#"IdType="ImmutableId""#)
+        .header("Content-Type", "text/plain")
+        .timeout(std::time::Duration::from_secs(90))
+        .body(BASE64.encode(wire.formatted()))
+        .send().await.and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Outlook 回复草稿创建失败: {e}"))?
+        .json::<DraftId>().await.map_err(|e| format!("无法读取 Outlook 回复草稿: {e}"))?;
+    let draft_url = message_url(&draft.id)?;
+    let addresses = client.get(draft_url.clone()).bearer_auth(token)
+        .header("Prefer", r#"IdType="ImmutableId""#)
+        .query(&[("$select", "isDraft,toRecipients,ccRecipients,bccRecipients")])
+        .timeout(std::time::Duration::from_secs(90))
+        .send().await.and_then(|r| r.error_for_status())
+        .map_err(|e| format!("无法核对 Outlook 回复草稿: {e}"))?
+        .json::<DraftRecipients>().await.map_err(|e| format!("无法核对 Outlook 回复收件地址: {e}"))?;
+    let matches = |actual: Vec<GraphRecipient>, expected: &[String]| {
+        let mut actual = actual.into_iter()
+            .map(|r| r.email_address.address.map(|a| a.trim().to_lowercase()))
+            .collect::<Option<Vec<_>>>();
+        if let Some(addresses) = &mut actual {
+            addresses.sort_unstable();
+        }
+        let mut expected = expected.iter()
+            .filter_map(|r| r.parse::<lettre::message::Mailbox>().ok())
+            .map(|r| r.email.to_string().to_lowercase()).collect::<Vec<_>>();
+        expected.sort_unstable();
+        actual.as_ref() == Some(&expected)
+    };
+    if !addresses.is_draft || !matches(addresses.to_recipients, &req.to)
+        || !matches(addresses.cc_recipients, &req.cc) || !matches(addresses.bcc_recipients, &req.bcc)
+    {
+        return Err("Outlook 回复草稿的地址与已确认地址不同，请在 Outlook 草稿中核对。".into());
+    }
+    Ok(draft_url)
+}
+
+pub(crate) async fn send_graph_at(
+    url: &str,
+    access_token: &str,
+    req: &ComposeRequest,
+) -> SendResponse {
+    let payload = graph_send_payload(req);
+
+    let client = Client::new();
+    let resp = client
+        .post(url)
+        .bearer_auth(access_token)
+        .json(&payload)
+        .timeout(std::time::Duration::from_secs(90))
+        .send()
+        .await;
+
+    classify_graph_send(resp)
+}
+
+fn classify_graph_send(resp: Result<reqwest::Response, reqwest::Error>) -> SendResponse {
+    match resp {
+        Ok(r) if r.status().is_success() => SendResponse {
+            outcome: SendOutcome::Sent,
+            message_id: None,
+            detail: "已通过 Microsoft Graph 发送".into(),
+        },
+        Ok(r) => SendResponse {
+            outcome: if r.status().is_server_error() || r.status() == 408 {
+                SendOutcome::Uncertain
+            } else {
+                SendOutcome::Failed
+            },
+            message_id: None,
+            detail: format!("Graph 发送失败: HTTP {}", r.status()),
+        },
+        Err(e) => SendResponse {
+            outcome: SendOutcome::Uncertain,
+            message_id: None,
+            detail: format!("Graph 发送连接中断，请检查已发送列表: {e}"),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphAttachmentResp {
+    content_bytes: Option<String>,
+}
+
+pub async fn download_graph_attachment(
+    access_token: &str,
+    provider_msg_id: &str,
+    attachment_id: &str,
+) -> Result<Vec<u8>, String> {
+    let url = format!(
+        "https://graph.microsoft.com/v1.0/me/messages/{provider_msg_id}/attachments/{attachment_id}"
+    );
+    let resp = Client::new()
+        .get(&url)
+        .bearer_auth(access_token)
+        .timeout(std::time::Duration::from_secs(90))
+        .send()
+        .await
+        .map_err(|e| format!("下载 Outlook 附件失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Graph 附件接口返回 HTTP {}", resp.status()));
+    }
+    let parsed: GraphAttachmentResp = resp.json().await.map_err(|e| e.to_string())?;
+    let b64 = parsed
+        .content_bytes
+        .ok_or_else(|| "Outlook 附件内容为空".to_string())?;
+    BASE64
+        .decode(&b64)
+        .map_err(|e| format!("解码 Outlook 附件失败: {e}"))
+}
