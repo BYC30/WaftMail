@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Waft — Calm, privacy-first desktop email client"
 authors = ["Waft Team"]
 edition = "2021"
+license = "Apache-2.0"
 
 [lib]
 name = "waftmail_lib"
@@ -33,7 +34,7 @@ mail-auth = { version = "0.13.3", default-features = false, features = ["aws-lc-
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 rusqlite = { version = "0.41", features = ["bundled", "functions"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-keyring = { version = "3", features = ["apple-native"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
@@ -48,6 +49,11 @@ idna = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+dirs = "7"
+tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [profile.release]
 lto = true

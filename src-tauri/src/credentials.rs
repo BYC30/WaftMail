@@ -1,6 +1,11 @@
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
+mod windows_store;
+#[cfg(windows)]
+pub use windows_store::{delete_secret, load_secret, save_secret};
+
 const SERVICE_NAME: &str = "app.waftmail.desktop";
 pub fn ai_endpoint(base: &str) -> Result<url::Url, String> {
     let url = url::Url::parse(base.trim()).map_err(|_| "AI 服务地址无效")?;
@@ -53,6 +58,7 @@ pub struct AccountSecret {
     pub client_id: Option<String>,
 }
 
+#[cfg(not(windows))]
 pub fn save_secret(account_id: &str, secret: &AccountSecret) -> Result<(), String> {
     let entry = Entry::new(SERVICE_NAME, account_id)
         .map_err(|e| format!("Keychain init failed: {e}"))?;
@@ -62,6 +68,7 @@ pub fn save_secret(account_id: &str, secret: &AccountSecret) -> Result<(), Strin
         .map_err(|e| format!("Failed to store credential in Keychain: {e}"))
 }
 
+#[cfg(not(windows))]
 pub fn load_secret(account_id: &str) -> Result<AccountSecret, String> {
     let entry = Entry::new(SERVICE_NAME, account_id)
         .map_err(|e| format!("Keychain init failed: {e}"))?;
@@ -71,6 +78,7 @@ pub fn load_secret(account_id: &str) -> Result<AccountSecret, String> {
     serde_json::from_str(&json).map_err(|e| format!("Corrupted credential payload: {e}"))
 }
 
+#[cfg(not(windows))]
 pub fn delete_secret(account_id: &str) -> Result<(), String> {
     let entry = Entry::new(SERVICE_NAME, account_id)
         .map_err(|e| format!("Keychain init failed: {e}"))?;
@@ -85,7 +93,7 @@ pub fn save_ai_api_key(provider: &str, base: &str, api_key: &str) -> Result<(), 
     let entry = ai_entry(provider, base)?;
     entry
         .set_password(api_key)
-        .map_err(|e| format!("Failed to store AI API key in Keychain: {e}"))
+        .map_err(|e| format!("Failed to store AI API key in the system credential store: {e}"))
 }
 
 pub fn load_ai_api_key(provider: &str, base: &str) -> Option<String> {
@@ -114,7 +122,7 @@ pub fn save_translation_api_key(provider: &str, api_key: &str) -> Result<(), Str
     let entry = translation_entry(provider)?;
     entry
         .set_password(api_key)
-        .map_err(|e| format!("Failed to store translation API key in Keychain: {e}"))
+        .map_err(|e| format!("Failed to store translation API key in the system credential store: {e}"))
 }
 
 pub fn load_translation_api_key(provider: &str) -> Option<String> {
@@ -133,4 +141,29 @@ pub fn delete_translation_api_key(provider: &str) -> Result<(), String> {
         Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("Failed to delete translation API key: {e}")),
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires an unlocked Secret Service session"]
+fn linux_account_store_round_trips_credentials() {
+    let account_id = format!("waftmail-test-{}", uuid::Uuid::new_v4());
+    let token = "synthetic-refresh-token".repeat(200);
+    let secret = AccountSecret {
+        password: None,
+        access_token: None,
+        refresh_token: Some(token.clone()),
+        expires_at: None,
+        client_id: None,
+    };
+
+    save_secret(&account_id, &secret).expect("save to Secret Service");
+    let restored = load_secret(&account_id);
+    delete_secret(&account_id).expect("delete from Secret Service");
+
+    assert_eq!(
+        restored.expect("read from a fresh keyring entry").refresh_token,
+        Some(token)
+    );
+    assert!(load_secret(&account_id).is_err());
 }

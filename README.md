@@ -1,0 +1,55 @@
+# ![Waftmail —— 极速、安静的现代邮箱客户端。](docs/assets/waftmail-banner.webp)
+
+<p align="center">
+  <strong>简体中文</strong> · <a href="README.en.md">English</a>
+</p>
+
+<p align="center">把多个邮箱放在一个桌面客户端里，查邮件、读会话、回信都顺手。</p>
+
+<p align="center">
+  <a href="#下载与登录"><strong>下载与登录</strong></a> ·
+  <a href="#从源码运行">从源码运行</a> ·
+  <a href="#参与贡献">参与贡献</a>
+</p>
+
+## 日常邮件
+
+- **找邮件**时，可以在本机搜索主题和正文，也可以按账号、文件夹或会话翻阅。
+- **写信和回信**时，可以保存草稿、核对回复对象，转发时带上原邮件的附件。
+- **读到陌生邮件**时，可以查看发件人、可疑链接和跟踪像素的提示，再决定如何处理。
+- **遇到外文或想润色草稿**时，可以按需配置翻译服务或 AI 模型。
+
+## 下载与登录
+
+安装包发布后可在 [GitHub Releases](https://github.com/peng2132/WaftMail/releases) 下载，安装后的应用名为 **Waft**。正式包发布前可以[从源码运行](#从源码运行)。
+
+| 平台 | 安装包 |
+| --- | --- |
+| Apple 芯片 Mac | 下载 `*_aarch64.dmg`，打开后将 Waft 拖入「应用程序」。 |
+| Windows x64 | 下载 `*_x64-setup.exe`。发布说明会标明签名状态。 |
+| Linux x64 | Ubuntu 或 Debian 用户可安装 `.deb`，也可为 `.AppImage` 添加执行权限后运行。 |
+
+Gmail 和 Outlook 支持浏览器 OAuth 登录。如果构建没有预设 Client ID，可在添加账号的高级设置中填写自己的 Client ID。其他邮箱可以通过 IMAP/SMTP 连接，服务器地址、端口和应用专用密码以邮箱服务商的设置为准。Linux 登录需要桌面会话提供可用的 Secret Service，例如 GNOME Keyring。
+
+## 数据与隐私
+
+邮件索引和草稿保存在本机数据库，邮箱凭据与服务密钥由系统加密保护。邮件同步直连对应邮箱服务商。开启翻译或 AI 功能时，相关请求会交给你配置的服务处理。
+
+## 从源码运行
+
+需要 Node.js 26.13.1、pnpm 10.32.0 和 [rustup](https://rustup.rs/)。Rust 工具链由 [`rust-toolchain.toml`](rust-toolchain.toml) 指定。macOS 需要 Xcode 命令行工具，Windows x64 需要 MSVC、Windows SDK 和 WebView2 Runtime。Linux 需要 WebKitGTK 4.1 和 D-Bus 开发库（Ubuntu 或 Debian 上为 `libdbus-1-dev`）。安装说明见 [Tauri 开发环境](https://v2.tauri.app/start/prerequisites/)。
+
+```sh
+git clone https://github.com/peng2132/WaftMail.git
+cd WaftMail
+pnpm install --frozen-lockfile
+pnpm tauri dev
+```
+
+## 参与贡献
+
+欢迎在 [Issues](https://github.com/peng2132/WaftMail/issues) 报告问题或提出建议。准备改代码时，请查看[贡献指南](CONTRIBUTING.md)、[AI 开发规则](AGENTS.md)和[测试要求](docs/testing.md)。
+
+安全问题请按[安全政策](SECURITY.md)私下报告。仓库设置与打包发布见[发版流程](docs/releasing.md)。
+
+项目代码采用 [Apache License 2.0](LICENSE)。

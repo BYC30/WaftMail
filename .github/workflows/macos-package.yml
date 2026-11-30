@@ -35,27 +35,28 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
-      - name: Build, sign and notarize Waftmail
+      - name: Build and sign Waftmail
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           WAFT_GMAIL_CLIENT_ID: ${{ vars.WAFT_GMAIL_CLIENT_ID }}
           WAFT_OUTLOOK_CLIENT_ID: ${{ vars.WAFT_OUTLOOK_CLIENT_ID }}
         run: |
-          for setting in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          for setting in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
             if [[ -z "${!setting}" ]]; then
               echo "::error::Missing ${setting} in the macos-release environment."
               exit 1
             fi
           done
           pnpm tauri build --ci --target aarch64-apple-darwin --bundles app,dmg -- --locked
-      - name: Verify the signed application and disk image
+      - name: Verify the app and notarize the final DMG
         shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           shopt -s nullglob
           bundle="$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle"
@@ -68,9 +69,7 @@ jobs:
           dmg="${installers[0]}"
           codesign --verify --deep --strict "$app"
           codesign --display --verbose=2 "$app" 2>&1 | grep -F 'Authority=Developer ID Application:' >/dev/null
-          xcrun stapler validate "$app"
-          codesign --verify --strict "$dmg"
-          hdiutil verify "$dmg"
+          bash .github/scripts/notarize-macos-dmg.sh "$dmg"
           (cd "$bundle/dmg" && shasum -a 256 "$(basename "$dmg")") > "$bundle/dmg/SHA256SUMS.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

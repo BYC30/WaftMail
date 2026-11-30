@@ -378,10 +378,10 @@ export function SettingsModal() {
       setAiConfig(saved);
       if (!clearKey && !overrides) {
         setAiKeyInput("");
-        toast.success("AI 配置已保存（密钥存储于 macOS 钥匙串）");
+        toast.success("AI 配置已保存");
       } else if (clearKey) {
         setAiKeyInput("");
-        toast.success("已清除本地钥匙串中的 API Key");
+        toast.success("已清除 API Key");
       }
     } catch (e) {
       toast.error(String(e));
@@ -889,7 +889,7 @@ export function SettingsModal() {
                               <div className="space-y-1">
                                 <div className="flex items-center justify-between">
                                   <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
-                                    API Key（macOS 钥匙串）
+                                    API Key
                                   </label>
                                   {aiConfig?.hasApiKey && (
                                     <button
@@ -911,7 +911,7 @@ export function SettingsModal() {
                                     aiConfig?.hasApiKey &&
                                     aiConfig.providerPreset === aiPreset &&
                                     aiConfig.baseUrl === aiBaseUrl
-                                      ? "••••••••（已存钥匙串）"
+                                      ? "••••••••（已保存）"
                                       : aiPreset === "ollama"
                                         ? "本地 Ollama 可留空"
                                         : "sk-..."
@@ -1001,7 +1001,7 @@ export function SettingsModal() {
                         <SettingsCard>
                           <SettingsSelectRow
                             title="翻译引擎"
-                            description="保留邮件原有排版、链接与图片位置；所有密钥存放在 macOS 钥匙串"
+                            description="保留邮件原有排版、链接与图片位置；密钥由本机系统加密保存"
                             value={trProvider}
                             onChange={(v) => {
                               setTrProvider(v);
@@ -1066,7 +1066,7 @@ export function SettingsModal() {
                                 <div className="space-y-1">
                                   <div className="flex items-center justify-between">
                                     <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
-                                      DeepL Auth Key（macOS 钥匙串）
+                                      DeepL Auth Key
                                     </label>
                                     {translationConfig?.provider === "deepl" &&
                                       translationConfig.hasApiKey && (
@@ -1090,7 +1090,7 @@ export function SettingsModal() {
                                     placeholder={
                                       translationConfig?.provider === "deepl" &&
                                       translationConfig.hasApiKey
-                                        ? "••••••••（已存钥匙串）"
+                                        ? "••••••••（已保存）"
                                         : "填写 Free (:fx) 或 Pro Auth Key"
                                     }
                                     className="w-full h-8 rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)]"
@@ -1117,7 +1117,7 @@ export function SettingsModal() {
                                 <div className="space-y-1">
                                   <div className="flex items-center justify-between">
                                     <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
-                                      Subscription Key（钥匙串）
+                                      Subscription Key
                                     </label>
                                     {translationConfig?.provider ===
                                       "microsoft" &&
@@ -1143,7 +1143,7 @@ export function SettingsModal() {
                                       translationConfig?.provider ===
                                         "microsoft" &&
                                       translationConfig.hasApiKey
-                                        ? "••••••••（已存钥匙串）"
+                                        ? "••••••••（已保存）"
                                         : "Azure Translator Key"
                                     }
                                     className="w-full h-8 rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)]"
@@ -1197,7 +1197,7 @@ export function SettingsModal() {
                                   <div className="space-y-1">
                                     <div className="flex items-center justify-between">
                                       <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
-                                        API Key（钥匙串）
+                                        API Key
                                       </label>
                                       {translationConfig?.provider ===
                                         "custom_llm" &&
@@ -1223,7 +1223,7 @@ export function SettingsModal() {
                                         translationConfig?.provider ===
                                           "custom_llm" &&
                                         translationConfig.hasApiKey
-                                          ? "••••••••（已存钥匙串）"
+                                          ? "••••••••（已保存）"
                                           : "本地模型可留空"
                                       }
                                       className="w-full h-8 rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)]"
@@ -1662,7 +1662,7 @@ export function SettingsModal() {
 
                         <SettingsCard>
                           <div className="px-4 py-3 text-[12px] text-[var(--waftmail-ink-2)] leading-relaxed">
-                            所有邮箱凭据与 AI API Key 均直接加密存储于 macOS 钥匙串（Keychain），邮件同步直连对应服务商 IMAP/SMTP 或官方 API，不经过任何第三方中转服务器。
+                            邮箱凭据与 AI API Key 均由本机系统加密保存，邮件同步直连对应服务商 IMAP/SMTP 或官方 API，不经过任何第三方中转服务器。
                           </div>
                         </SettingsCard>
                       </>

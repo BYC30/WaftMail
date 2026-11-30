@@ -1,0 +1,17 @@
+name: 功能建议
+description: 说明希望改进的邮件使用场景
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景
+      description: 你在处理哪项邮件任务，目前遇到了什么困难？
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 建议用虚构的邮件内容描述所需体验。
+    validations:
+      required: true

@@ -1,0 +1,31 @@
+# WaftMail AI 开发规则
+
+## 开工前
+
+- 先运行 `git status --short`，再读涉及的调用路径和现有测试。已有工作区改动由原作者保留。
+- 把任务写成可检查的行为。修复问题时，优先用合成数据复现，然后做最小修复并运行对应回归。
+- 提交、推送、合并、正式发布及使用真实账号发送测试邮件前，确认已有任务授权。
+
+## 按改动找入口
+
+| 改动范围 | 先看的代码和规则 |
+| --- | --- |
+| 窗口、邮箱列表、阅读和写信界面 | `src/components/`、`src/hooks/`、`src/lib/tauri.ts`，以及 [UI 验收](docs/testing.md#按改动范围验收) |
+| 邮件同步、发送、回复、转发和附件 | `src-tauri/src/mail/`、`src-tauri/src/commands.rs`、`src-tauri/src/reliability_tests.rs` |
+| 邮件安全、渲染和外部链接 | `src-tauri/src/security.rs`、`src-tauri/src/privacy.rs`、`src/lib/` |
+| 邮箱登录、模型和翻译密钥 | `src-tauri/src/credentials.rs`、`src-tauri/src/credentials/windows_store.rs`、`src-tauri/src/mail/oauth.rs` |
+| 数据库、索引和升级 | `src-tauri/src/db/`、`src-tauri/src/reliability_tests.rs` |
+| CI、签名和安装包 | `.github/workflows/`、`src-tauri/tauri.conf.json`、[发版流程](docs/releasing.md) |
+
+## 邮件与本地数据
+
+- 凭据通过 `credentials` 模块保存。macOS 使用钥匙串，Windows 邮箱凭据由当前用户的 DPAPI 加密，AI 和翻译密钥使用 Windows 凭据管理器。Linux 通过桌面 Secret Service 存取凭据。保持已有平台凭据的读取兼容。
+- 使用合成邮箱、虚构附件和隔离的应用数据测试。提交、日志、截图和公开报告里只使用脱敏材料。
+- 同步和迁移改动保留旧版邮件、草稿和索引，验证中断、失败和重试。发送相关改动核对最终账号、收件人与附件，并测试失败或结果未知时的重试行为。
+- UI 更改沿用现有组件和命令边界，跨平台交互分别核对窗口、键盘和路径行为。
+
+## 完成前
+
+1. 按 [测试要求](docs/testing.md) 选择本次触发的检查。前端运行 `pnpm build`，Rust 运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml`。本机有专用构建与存储入口时遵循该机器的规则。
+2. 已动的路径用针对性场景复测。改到安装或启动流程时，验证构建产物安装后的入口。变更导致的失败在本次修复，保留回归用例、断言和必过检查。
+3. 在交付说明里记录实际运行的命令、平台、结果和缺失覆盖。分别标记交叉编译、模拟、CI 和安装后验证的结果。每个平台单独判断是否完成验收。

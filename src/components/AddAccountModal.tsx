@@ -325,7 +325,7 @@ export function AddAccountModal() {
                     className="space-y-5"
                   >
                     <p className="text-[12px] text-[var(--waftmail-ink-3)]">
-                      选择邮箱服务商，密码与令牌仅加密存于本地 macOS 钥匙串
+                      选择邮箱服务商，密码与令牌由本机系统加密保存
                     </p>
 
                     {/* Side-by-Side Raised OAuth Quick Login Cards */}

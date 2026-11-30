@@ -1,0 +1,243 @@
+name: Desktop release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  preflight:
+    name: Verify tag, project versions and main CI
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    outputs:
+      tag: ${{ steps.candidate.outputs.tag }}
+      commit: ${{ steps.candidate.outputs.commit }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the release candidate
+        id: candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            tag="$(python3 -c 'import json; print("v" + json.load(open("package.json"))["version"])')"
+          fi
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a stable release tag such as v0.1.0."
+            exit 1
+          fi
+
+          RELEASE_TAG="$tag" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import tomllib
+
+          version = os.environ["RELEASE_TAG"][1:]
+          manifests = {
+              "package.json": json.loads(Path("package.json").read_text())["version"],
+              "src-tauri/tauri.conf.json": json.loads(Path("src-tauri/tauri.conf.json").read_text())["version"],
+              "src-tauri/Cargo.toml": tomllib.loads(Path("src-tauri/Cargo.toml").read_text())["package"]["version"],
+          }
+          for path, actual in manifests.items():
+              if actual != version:
+                  raise SystemExit(f"::error::{path} has version {actual}, expected {version} from the release tag.")
+          PY
+
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::The release tag must point to a commit on main."
+            exit 1
+          fi
+          sha="$(git rev-parse HEAD)"
+          if git show-ref --verify --quiet "refs/tags/$tag" &&
+             [[ "$(git rev-list -n 1 "refs/tags/$tag")" != "$sha" ]]; then
+            echo "::error::$tag already points to a different commit."
+            exit 1
+          fi
+          successful_runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f status=success -f "head_sha=$sha" --jq .total_count)"
+          if [[ "$successful_runs" -eq 0 ]]; then
+            echo "::error::The release commit must pass CI on main before release."
+            exit 1
+          fi
+          printf 'tag=%s\ncommit=%s\n' "$tag" "$sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: preflight
+    runs-on: ${{ matrix.runner }}
+    environment: ${{ matrix.environment }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple silicon)
+            runner: macos-15
+            environment: macos-release
+            artifact: release-macos-arm64
+            installers: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          - name: Windows (x64)
+            runner: windows-2025
+            environment: windows-release
+            artifact: release-windows-x64
+            installers: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          - name: Linux (x64)
+            runner: ubuntu-22.04
+            environment: linux-release
+            artifact: release-linux-x64
+            installers: |
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+    env:
+      CARGO_INCREMENTAL: "0"
+      WAFT_GMAIL_CLIENT_ID: ${{ vars.WAFT_GMAIL_CLIENT_ID }}
+      WAFT_OUTLOOK_CLIENT_ID: ${{ vars.WAFT_OUTLOOK_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Install Linux packaging and test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev patchelf xdg-utils xvfb xauth xdotool
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build and sign the macOS installer
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          for setting in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
+            if [[ -z "${!setting}" ]]; then
+              echo "::error::Configure $setting in the macos-release environment."
+              exit 1
+            fi
+          done
+          pnpm tauri build --target aarch64-apple-darwin --bundles app,dmg --ci -- --locked
+
+          app="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waft.app"
+          codesign --verify --deep --strict "$app"
+          codesign --display --verbose=2 "$app" 2>&1 | grep -F 'Authority=Developer ID Application:' >/dev/null
+      - name: Notarize and verify the final macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash .github/scripts/notarize-macos-dmg.sh src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+      - name: Build the Windows NSIS installer
+        if: runner.os == 'Windows'
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --ci --no-sign -- --locked
+      - name: Install, launch and uninstall on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/smoke-windows-installer.ps1 -BundleDirectory src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis
+      - name: Build the Linux DEB and AppImage
+        if: runner.os == 'Linux'
+        run: pnpm tauri build --target x86_64-unknown-linux-gnu --bundles deb,appimage --ci -- --locked
+      - name: Verify installation and startup on Linux
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/smoke-linux-installers.sh src-tauri/target/x86_64-unknown-linux-gnu/release/bundle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.installers }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the verified installers to Releases
+    needs: [preflight, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/waftmail-installers
+          merge-multiple: true
+      - name: Upload and publish all installers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          shopt -s nullglob
+          assets="$RUNNER_TEMP/waftmail-installers"
+          dmgs=("$assets"/*.dmg)
+          exes=("$assets"/*-setup.exe)
+          debs=("$assets"/*.deb)
+          appimages=("$assets"/*.AppImage)
+          if [[ ${#dmgs[@]} -ne 1 || ${#exes[@]} -ne 1 || ${#debs[@]} -ne 1 || ${#appimages[@]} -ne 1 ]]; then
+            echo "::error::Expected one macOS DMG, one Windows installer, one Linux DEB and one Linux AppImage."
+            exit 1
+          fi
+          installers=("${dmgs[0]}" "${exes[0]}" "${debs[0]}" "${appimages[0]}")
+          checksum="$assets/SHA256SUMS.txt"
+          (cd "$assets" && sha256sum -- "${installers[@]##*/}") > "$checksum"
+
+          if existing="$(gh release view "$RELEASE_TAG" --json isDraft,body 2>/dev/null)"; then
+            if ! jq -e '.isDraft and (.body | contains("<!-- waftmail-release-workflow -->"))' <<< "$existing" >/dev/null; then
+              echo "::error::An existing release needs maintainer review before its assets can be changed."
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" "${installers[@]}" "$checksum" LICENSE --clobber
+          else
+            notes="$RUNNER_TEMP/waftmail-release-notes.md"
+            cat > "$notes" <<'NOTES'
+          <!-- waftmail-release-workflow -->
+          ## 下载安装 / Downloads
+
+          - **macOS（Apple 芯片 / Apple silicon）** · `.dmg`。已签名、公证并附票据。Signed and notarized.
+          - **Windows x64** · `-setup.exe`。安装包未做 Authenticode 签名。The installer is unsigned.
+          - **Linux x64** · `.deb` 或 / or `.AppImage`。Built on Ubuntu 22.04.
+
+          `SHA256SUMS.txt` 提供安装包校验值。Verify downloads against `SHA256SUMS.txt`.
+          NOTES
+            tag_options=(--target "$RELEASE_COMMIT")
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              tag_options=(--verify-tag)
+            fi
+            gh release create "$RELEASE_TAG" "${installers[@]}" "$checksum" LICENSE "${tag_options[@]}" \
+              --draft --generate-notes --title "Waftmail $RELEASE_TAG" --notes-file "$notes"
+          fi
+
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' |
+            LC_ALL=C sort > "$RUNNER_TEMP/waftmail-release-assets.txt"
+          printf '%s\n' "${installers[@]##*/}" SHA256SUMS.txt LICENSE |
+            LC_ALL=C sort | diff - "$RUNNER_TEMP/waftmail-release-assets.txt"
+          gh release edit "$RELEASE_TAG" --draft=false --latest
