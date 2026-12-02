@@ -57,3 +57,7 @@ pnpm tauri dev
 安全问题请按[安全政策](SECURITY.zh-CN.md)私下报告。测试、发版和应用内更新见[文档索引](docs/README.md)。
 
 项目代码采用 [Apache License 2.0](LICENSE)。
+
+## 社区
+
+- [LINUX DO](https://linux.do/)：交流使用经验、反馈问题与建议。
