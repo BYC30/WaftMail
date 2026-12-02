@@ -60,4 +60,4 @@ Waftmail is licensed under the [Apache License 2.0](LICENSE).
 
 ## Community
 
-Community link: [LINUX DO](https://linux.do/).
+- [LINUX DO](https://linux.do/)：交流使用经验、反馈问题与建议。
