@@ -57,3 +57,7 @@ Bug reports and ideas are welcome in [Issues](https://github.com/peng2132/WaftMa
 Report vulnerabilities privately as described in the [security policy](SECURITY.md). The [documentation index](docs/README.md) links to testing, releases, and desktop updates.
 
 Waftmail is licensed under the [Apache License 2.0](LICENSE).
+
+## Community
+
+Community link: [LINUX DO](https://linux.do/).
