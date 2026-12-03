@@ -70,6 +70,69 @@ impl Database {
         Ok(())
     }
 
+    /// Repairs an empty, never-synced folder row stored under an over-escaped IMAP quoted name
+    /// (for example `A\\` instead of `A\`) so upgrading does not leave a broken duplicate
+    /// folder in the sidebar while preserving any real folder that already holds mail.
+    pub(crate) fn migrate_empty_escaped_folder(
+        &self,
+        account_id: &str,
+        escaped_remote_name: &str,
+        remote_name: &str,
+        name: &str,
+        role: &str,
+    ) -> Result<(), String> {
+        if escaped_remote_name == remote_name {
+            return Ok(());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let target_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE account_id = ?1 AND remote_name = ?2)",
+                params![account_id, remote_name],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let stale: Option<String> = tx
+            .query_row(
+                "SELECT f.id FROM folders f
+                 WHERE f.account_id = ?1 AND f.remote_name = ?2
+                   AND f.uid_validity = 0 AND f.uid_next = 0
+                   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.folder_id = f.id)
+                   AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.folder_id = f.id)",
+                params![account_id, escaped_remote_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(stale_id) = stale else {
+            return Ok(());
+        };
+        let changed = if target_exists {
+            tx.execute(
+                "DELETE FROM folders
+                 WHERE id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pending_ops p
+                       WHERE p.account_id = ?2 AND instr(p.payload_json, ?1) > 0
+                   )",
+                params![stale_id, account_id],
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            tx.execute(
+                "UPDATE folders SET remote_name = ?1, name = ?2, role = ?3, is_present = 1 WHERE id = ?4",
+                params![remote_name, name, role, stale_id],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        tx.commit().map_err(|e| e.to_string())?;
+        if changed > 0 {
+            self.record_sync_change(|changes| changes.folders_changed = true);
+        }
+        Ok(())
+    }
+
     pub(crate) fn rename_imap_folders(
         &self, account: &str, renames: &[(String, String, String)],
     ) -> Result<(), String> {
