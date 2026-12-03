@@ -138,7 +138,7 @@ pub fn run() {
     });
 
     let context = tauri::generate_context!();
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     let context = {
         let mut context = context;
         for window in &mut context.config_mut().app.windows {
@@ -289,6 +289,7 @@ pub fn run() {
             desktop_update::restart_after_update,
             commands::get_decision_config,
             commands::save_decision_config,
+            commands::decision_backfill,
             commands::test_decision_connection,
             commands::decision_check_draft,
             commands::get_message_triage,
@@ -311,6 +312,7 @@ pub fn run() {
             commands::list_threads,
             commands::get_thread_detail,
             commands::get_message_body,
+            commands::load_inline_images,
             commands::set_message_spam,
             commands::undo_message_spam,
             commands::mutate_threads,
