@@ -17,6 +17,7 @@ import {
   Sliders,
   Terminal,
   User,
+  Users,
   Eye,
   PenLine,
   Sparkles,
@@ -48,6 +49,7 @@ import {
   SettingsToggleRow,
 } from "@/components/SettingsRows";
 import { AccountPasswordForm } from "@/components/AccountPasswordForm";
+import { ContactSettings } from "@/components/ContactSettings";
 import waftIcon from "@/assets/providers/waft.png";
 import { EASE_APPLE, SPRING_SNAPPY } from "@/lib/motion";
 import { api } from "@/lib/tauri";
@@ -62,6 +64,7 @@ import {
 } from "@/lib/emailTranslator";
 import { cn } from "@/lib/cn";
 import type {
+  Account,
   AiTestResult,
   SaveAiConfigRequest,
   SaveTranslationConfigRequest,
@@ -69,9 +72,111 @@ import type {
   TranslationTestResult,
 } from "@/types/mail";
 
+function AccountStoragePanel({ accounts, days }: { accounts: Account[]; days?: number | null }) {
+  const eligible = accounts.filter((account) => account.provider !== "demo" && !account.serverConfig.pop3
+    && !(account.authMethod === "oauth" && (account.provider === "gmail" || account.provider === "outlook")));
+  const [open, setOpen] = useState(false);
+  const [selected, setSelected] = useState<string>();
+  const [info, setInfo] = useState<{ id: string; value: Awaited<ReturnType<typeof api.localStorageInfo>> }>();
+  const [confirm, setConfirm] = useState<"attachments" | "bodies">();
+  const [busy, setBusy] = useState(false);
+  const accountId = eligible.find((account) => account.id === selected)?.id ?? eligible[0]?.id;
+  const storage = info?.id === accountId ? info?.value : undefined;
+
+  useEffect(() => {
+    if (!open || !accountId) return;
+    let cancelled = false;
+    api.localStorageInfo(accountId).then((value) => {
+      if (!cancelled) setInfo({ id: accountId, value });
+    }).catch((error) => {
+      if (!cancelled) toast.error(uiDiagnostic(error));
+    });
+    return () => { cancelled = true; };
+  }, [accountId, days, open]);
+
+  if (!accountId) return null;
+  const clear = async () => {
+    if (!confirm || busy) return;
+    setBusy(true);
+    try {
+      const result = await api.clearLocalStorage(accountId, confirm === "bodies");
+      setConfirm(undefined);
+      if (result.attachments + result.bodies === 0) {
+        toast.info(uiText("当前没有可清理的本地副本"));
+      } else if (result.reclaimedBytes > 0) {
+        toast.success(uiText("已释放 {0} 本地空间", formatBytes(result.reclaimedBytes)));
+      } else {
+        toast.success(uiText("已清理本地内容，数据库空间可供复用"));
+      }
+      setInfo({ id: accountId, value: await api.localStorageInfo(accountId) });
+    } catch (error) {
+      toast.error(uiDiagnostic(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SettingsCard>
+      <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+        <span className="text-[12.5px] text-[var(--waftmail-ink)]">{uiText("本地存储")}</span>
+        <PressButton size="sm" disabled={busy} aria-expanded={open} onClick={() => {
+          setOpen(!open);
+          setConfirm(undefined);
+        }}>
+          {open ? uiText("收起") : uiText("管理")}
+        </PressButton>
+      </div>
+      {open && (
+        <div className="border-t border-[var(--waftmail-border-subtle)]">
+          {eligible.length > 1 && (
+            <SettingsSelectRow title={uiText("账号")} value={accountId}
+              options={eligible.map((account) => ({ value: account.id, label: account.email }))}
+              onChange={(id) => {
+                if (busy) return;
+                setConfirm(undefined);
+                setSelected(id);
+              }}
+            />
+          )}
+          <div className="space-y-2 px-4 py-2.5 text-[12px] text-[var(--waftmail-ink-2)]">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <span>{uiText("附件缓存")} {storage ? formatBytes(storage.attachmentBytes) : "…"}</span>
+              <PressButton size="sm" disabled={busy || !storage?.attachmentBytes}
+                onClick={() => setConfirm("attachments")}>{uiText("清理附件缓存")}</PressButton>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <span>{uiText("同步范围外的正文")} {storage && days ? formatBytes(storage.olderBodyBytes) : ""}</span>
+              <PressButton size="sm" disabled={busy || !days || !storage?.olderBodies}
+                onClick={() => setConfirm("bodies")}>{uiText("清理旧邮件正文")}</PressButton>
+            </div>
+            {!days && <p>{uiText("选择有限的同步范围后可清理旧邮件正文")}</p>}
+            {confirm && (
+              <div className="space-y-2 rounded-lg border border-[var(--waftmail-border-subtle)] p-2.5">
+                <p>{confirm === "attachments"
+                  ? uiText("清理已核实可重新下载的附件。再次打开时需联网。")
+                  : uiText("保留邮件列表和主题搜索。再次打开正文时需联网。")}</p>
+                <div className="flex flex-wrap gap-2">
+                  <PressButton size="sm" disabled={busy} onClick={() => setConfirm(undefined)}>
+                    {uiText("取消")}
+                  </PressButton>
+                  <PressButton size="sm" variant="danger" disabled={busy} onClick={() => void clear()}>
+                    {busy ? uiText("清理中…") : uiText("确认清理")}
+                  </PressButton>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </SettingsCard>
+  );
+}
+
 type NavId =
   | "general"
   | "accounts"
+  | "contacts"
   | "reading"
   | "compose"
   | "ai"
@@ -127,6 +232,7 @@ function normalizeTab(t: SettingsTab): NavId {
   if (
     t === "general" ||
     t === "accounts" ||
+    t === "contacts" ||
     t === "reading" ||
     t === "compose" ||
     t === "ai" ||
@@ -920,6 +1026,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
   const navItems: Array<{ id: NavId; label: string; icon: typeof Sliders }> = [
     { id: "general", label: uiText("通用"), icon: Sliders },
     { id: "accounts", label: uiText("账号"), icon: User },
+    { id: "contacts", label: uiText("联系人"), icon: Users },
     { id: "reading", label: uiText("阅读"), icon: Eye },
     { id: "compose", label: uiText("撰写与签名"), icon: PenLine },
     { id: "ai", label: uiText("AI 与安全"), icon: Sparkles },
@@ -1099,6 +1206,12 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                               void updateSettings({ markReadOnOpen: v })
                             }
                           />
+                          <SettingsToggleRow
+                            title={uiText("新邮件通知")}
+                            description={uiText("Waft 在后台时通过系统提醒新邮件")}
+                            checked={settings.newMailNotifications}
+                            onChange={(v) => void updateSettings({ newMailNotifications: v })}
+                          />
                         </SettingsCard>
 
                         <SettingsCard>
@@ -1223,6 +1336,8 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                         )}
                       </>
                     )}
+
+                    {tab === "contacts" && <ContactSettings />}
 
                     {tab === "compose" && (
                       <>
@@ -1693,6 +1808,20 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                         )}
                                       </p>
                                       <p>{uiDiagnostic(op.reason)}</p>
+                                      <div className="flex flex-wrap gap-2">
+                                      {op.retryable && <PressButton
+                                        size="sm"
+                                        onClick={async () => {
+                                          try {
+                                            await api.retryReviewFlag(op.id);
+                                            setReviewOps((items) => items.filter((item) => item.id !== op.id));
+                                          } catch (error) {
+                                            toast.error(uiDiagnostic(error));
+                                          }
+                                        }}
+                                      >
+                                        {uiText("重新提交")}
+                                      </PressButton>}
                                       <PressButton
                                         size="sm"
                                         onClick={async () => {
@@ -1703,13 +1832,15 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                                 (item) => item.id !== op.id
                                               )
                                             );
+                                            void syncNow(acc.id);
                                           } catch (error) {
                                             toast.error(uiDiagnostic(error));
                                           }
                                         }}
                                       >
-                                        {uiText("关闭这条旧操作")}
+                                        {uiText("采用服务器状态")}
                                       </PressButton>
+                                      </div>
                                     </div>
                                   ))}
                                 <AnimatePresence initial={false}>
@@ -1866,6 +1997,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                             options={syncRangeOptions(settings.syncWindowDays)}
                           />
                         </SettingsCard>
+                        <AccountStoragePanel accounts={accounts} days={settings.syncWindowDays} />
                       </>
                     )}
 

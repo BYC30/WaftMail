@@ -35,6 +35,7 @@ export type SettingsTab =
   | "accounts"
   | "reading"
   | "compose"
+  | "contacts"
   | "ai"
   | "translation"
   | "shortcuts"
@@ -191,12 +192,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   blockRemoteImages: true,
   blockTrackers: true,
   darkenMessages: true,
-  sendDelaySeconds: 5,
+  sendDelaySeconds: 0,
   markReadOnOpen: true,
   archiveAfterReply: false,
   confirmBeforeTrash: false,
   textZoom: 1.0,
   syncWindowDays: null,
+  newMailNotifications: true,
   // As on the Rust side: off on Linux, where not every desktop shows tray icons.
   closeToTray: typeof navigator === "undefined" || !/^Linux/i.test(navigator.platform),
 };
@@ -222,6 +224,7 @@ function applyThemeClass(theme: AppSettings["theme"]): "light" | "dark" {
 
 let settingsLoad: Promise<void> | undefined;
 let settingsWrites = Promise.resolve();
+const syncRequests = new Set<string | null>();
 
 function showSettings(settings: AppSettings) {
   const resolvedTheme = applyThemeClass(settings.theme);
@@ -414,9 +417,9 @@ function prefetchNeighbours(threads: ThreadSummary[], threadId: string, spam: bo
   }, 160);
 }
 
-// A thread opened from search may live outside the current folder; keep it open across
-// refreshes instead of jumping back to the first row of the list.
-let detachedSelection: string | null = null;
+// Keep search results open across refreshes. An unread letter that just became read
+// stays open only in the list scope where the user selected it.
+let detachedSelection: { id: string; scope?: number } | null = null;
 
 function threadListQuery(state: WaftmailState) {
   return {
@@ -512,7 +515,7 @@ async function refreshOpenThread(id: string, spam: boolean) {
   if (request !== detailVersion || id !== state.selectedThreadId) return;
   if (!detail) {
     detailCache.delete(detailKey(id, spam));
-    if (id === detachedSelection) {
+    if (id === detachedSelection?.id) {
       // The detached thread is gone for good; fall back to the list.
       detachedSelection = null;
       useWaftmailStore.setState({ selectedThreadId: null, activeDetail: null });
@@ -765,7 +768,8 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const keepSelected =
       selected !== null &&
       (threads.some((t) => t.id === selected) ||
-        selected === detachedSelection);
+        (selected === detachedSelection?.id &&
+          (detachedSelection.scope === undefined || detachedSelection.scope === scope)));
     const id = keepSelected
       ? selected
       : get().viewportWidth < NARROW_BREAKPOINT
@@ -799,7 +803,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const current = get().activeDetail;
     detachedSelection =
       threadId && !get().threads.some((t) => t.id === threadId)
-        ? threadId
+        ? { id: threadId }
         : null;
     set({
       selectedThreadId: threadId,
@@ -829,6 +833,9 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     prefetchNeighbours(get().threads, threadId, spam);
 
     if (detail?.summary.isUnread && get().settings.markReadOnOpen) {
+      if (get().onlyUnread && detachedSelection?.id !== threadId) {
+        detachedSelection = { id: threadId, scope: listScopeVersion };
+      }
       // Clear the unread dot right away; the write and the count refresh follow.
       set((s) => ({
         threads: s.threads.map((t) =>
@@ -1268,9 +1275,16 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   },
 
   syncNow: async (accountId = null) => {
+    if (syncRequests.has(null) || syncRequests.has(accountId) || (accountId === null && syncRequests.size > 0)) return;
+    syncRequests.add(accountId);
     try {
       const count = await api.syncAccount(accountId);
-      toast.success(count > 0 ? uiText("已同步 {0} 封新邮件", count) : uiText("邮箱已是最新状态"));
+      const unfinished = Object.values(get().syncStatus).some(
+        (status) => (accountId === null || accountId === status.accountId) && status.pendingOpsCount > 0,
+      );
+      if (count > 0 || !unfinished) {
+        toast.success(count > 0 ? uiText("已同步 {0} 封新邮件", count) : uiText("邮箱已是最新状态"));
+      }
     } catch (e) {
       // Paused actions are not retried by syncing again; point to where they are resolved.
       const paused = Object.values(get().syncStatus).some(
@@ -1282,6 +1296,8 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
           onClick: () => get().setSettingsOpen(true, "accounts"),
         },
       } : undefined);
+    } finally {
+      syncRequests.delete(accountId);
     }
   },
 

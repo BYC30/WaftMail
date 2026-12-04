@@ -325,6 +325,7 @@ pub struct SyncReviewItem {
     pub subject: String,
     pub action: String,
     pub reason: String,
+    pub retryable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,7 +465,7 @@ pub struct SendResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatusPayload {
     pub account_id: String,
-    pub state: String, // "idle" | "syncing" | "error"
+    pub state: String, // "idle" | "syncing" | "writing" | "retrying" | "error"
     pub detail: String,
     pub pending_ops_count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -500,6 +501,8 @@ pub struct AppSettings {
     pub block_trackers: bool,
     pub darken_messages: bool,
     pub send_delay_seconds: i64,
+    #[serde(default = "default_new_mail_notifications")]
+    pub new_mail_notifications: bool,
     pub mark_read_on_open: bool,
     pub archive_after_reply: bool,
     pub confirm_before_trash: bool,
@@ -523,6 +526,10 @@ pub struct AppSettings {
 /// there closing quits unless the user turns this on.
 pub fn default_close_to_tray() -> bool {
     !cfg!(target_os = "linux")
+}
+
+fn default_new_mail_notifications() -> bool {
+    true
 }
 
 /// One AI reply choice: a quick reply (what to say) or a tone (how to say it).
@@ -564,7 +571,8 @@ impl Default for AppSettings {
             block_remote_images: false,
             block_trackers: true,
             darken_messages: true,
-            send_delay_seconds: 5,
+            send_delay_seconds: 0,
+            new_mail_notifications: default_new_mail_notifications(),
             mark_read_on_open: true,
             archive_after_reply: false,
             confirm_before_trash: false,
